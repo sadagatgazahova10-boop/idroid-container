@@ -4,8 +4,6 @@ package dev.machbox.container;
 
 import org.junit.Test;
 
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -15,18 +13,15 @@ import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-import javax.imageio.ImageIO;
-
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class CgbiPngDecoderTest {
 
     @Test
-    public void convertsCgbiPremultipliedBgraToStandardRgbaPngWithValidCrcAndImageIoDecode() throws Exception {
+    public void convertsCgbiPremultipliedBgraToStandardRgbaPngWithValidCrc() throws Exception {
         // 2x2 RGBA image:
         // Row 0 (Sub filter):
         //   (0,0): straight RGBA=(200,100,40,128) -> premultiplied BGRA=(20,50,100,128)
@@ -69,40 +64,38 @@ public class CgbiPngDecoderTest {
         byte[] standardPng = CgbiPngDecoder.normalize(cgbiPng);
         assertTrue(CgbiPngDecoder.isPng(standardPng));
         assertFalse(CgbiPngDecoder.isCgbiPng(standardPng));
-        verifyAllChunkCrcs(standardPng);
+        verifyAllChunkCrcsAndStructure(standardPng, 2, 2, 6);
 
-        // Verify standard JVM ImageIO decodes the normalized PNG cleanly with exact colors
-        BufferedImage img = ImageIO.read(new ByteArrayInputStream(standardPng));
-        assertNotNull(img);
-        assertEquals(2, img.getWidth());
-        assertEquals(2, img.getHeight());
-
-        // (1,0): opaque RGBA = (10, 220, 250, 255)
-        int argb10 = img.getRGB(1, 0);
-        assertEquals(255, (argb10 >>> 24) & 0xFF);
-        assertEquals(10, (argb10 >>> 16) & 0xFF);
-        assertEquals(220, (argb10 >>> 8) & 0xFF);
-        assertEquals(250, argb10 & 0xFF);
-
-        // (0,1): fully transparent -> (0, 0, 0, 0)
-        assertEquals(0, img.getRGB(0, 1));
-
-        // (1,1): opaque RGBA = (255, 64, 32, 255)
-        int argb11 = img.getRGB(1, 1);
-        assertEquals(255, (argb11 >>> 24) & 0xFF);
-        assertEquals(255, (argb11 >>> 16) & 0xFF);
-        assertEquals(64, (argb11 >>> 8) & 0xFF);
-        assertEquals(32, argb11 & 0xFF);
-
-        // Also check raw zlib IDAT bytes for pixel (0,0) un-premultiplication
+        // Inflate standard zlib IDAT and verify every RGBA pixel across both rows
         byte[] idat = extractChunk(standardPng, "IDAT");
         byte[] decoded = inflateZlib(idat);
         assertEquals(2 * 9, decoded.length);
+
+        // Row 0 filter None
         assertEquals(0, decoded[0]);
+        // (0,0) un-premultiplied: r=(100*255+64)/128=199, g=100, b=40, a=128
         assertEquals(199, decoded[1] & 0xFF);
         assertEquals(100, decoded[2] & 0xFF);
         assertEquals(40, decoded[3] & 0xFF);
         assertEquals(128, decoded[4] & 0xFF);
+        // (1,0) opaque RGBA = (10, 220, 250, 255)
+        assertEquals(10, decoded[5] & 0xFF);
+        assertEquals(220, decoded[6] & 0xFF);
+        assertEquals(250, decoded[7] & 0xFF);
+        assertEquals(255, decoded[8] & 0xFF);
+
+        // Row 1 filter None
+        assertEquals(0, decoded[9]);
+        // (0,1) transparent RGBA = (0, 0, 0, 0)
+        assertEquals(0, decoded[10] & 0xFF);
+        assertEquals(0, decoded[11] & 0xFF);
+        assertEquals(0, decoded[12] & 0xFF);
+        assertEquals(0, decoded[13] & 0xFF);
+        // (1,1) opaque RGBA = (255, 64, 32, 255)
+        assertEquals(255, decoded[14] & 0xFF);
+        assertEquals(64, decoded[15] & 0xFF);
+        assertEquals(32, decoded[16] & 0xFF);
+        assertEquals(255, decoded[17] & 0xFF);
     }
 
     @Test
@@ -113,14 +106,14 @@ public class CgbiPngDecoderTest {
 
         byte[] standardPng = CgbiPngDecoder.normalize(cgbiPng);
         assertFalse(CgbiPngDecoder.isCgbiPng(standardPng));
-        verifyAllChunkCrcs(standardPng);
+        verifyAllChunkCrcsAndStructure(standardPng, 1, 1, 2);
 
-        BufferedImage img = ImageIO.read(new ByteArrayInputStream(standardPng));
-        assertNotNull(img);
-        int rgb = img.getRGB(0, 0);
-        assertEquals(240, (rgb >>> 16) & 0xFF);
-        assertEquals(120, (rgb >>> 8) & 0xFF);
-        assertEquals(30, rgb & 0xFF);
+        byte[] decoded = inflateZlib(extractChunk(standardPng, "IDAT"));
+        assertEquals(4, decoded.length);
+        assertEquals(0, decoded[0]);
+        assertEquals(240, decoded[1] & 0xFF);
+        assertEquals(120, decoded[2] & 0xFF);
+        assertEquals(30, decoded[3] & 0xFF);
     }
 
     @Test
@@ -135,20 +128,37 @@ public class CgbiPngDecoderTest {
         assertArrayEquals(input, CgbiPngDecoder.normalize(input));
     }
 
-    private static void verifyAllChunkCrcs(byte[] png) {
+    private static void verifyAllChunkCrcsAndStructure(byte[] png, int wantW, int wantH, int wantColorType) {
         int pos = 8;
+        boolean sawIhdr = false;
+        boolean sawIdat = false;
         boolean sawIend = false;
         while (pos + 12 <= png.length) {
             int len = ByteBuffer.wrap(png, pos, 4).order(ByteOrder.BIG_ENDIAN).getInt();
             String type = new String(png, pos + 4, 4, StandardCharsets.US_ASCII);
+            assertFalse("CgBI chunk must be stripped", "CgBI".equals(type));
             int expectedCrc = ByteBuffer.wrap(png, pos + 8 + len, 4).order(ByteOrder.BIG_ENDIAN).getInt();
             CRC32 crc = new CRC32();
             crc.update(png, pos + 4, 4 + len);
             assertEquals("CRC mismatch for chunk " + type, expectedCrc, (int) crc.getValue());
-            if ("IEND".equals(type)) sawIend = true;
+            if ("IHDR".equals(type)) {
+                assertFalse("IHDR must be first chunk", sawIhdr || sawIdat || sawIend);
+                sawIhdr = true;
+                ByteBuffer bb = ByteBuffer.wrap(png, pos + 8, len).order(ByteOrder.BIG_ENDIAN);
+                assertEquals(wantW, bb.getInt(0));
+                assertEquals(wantH, bb.getInt(4));
+                assertEquals(wantColorType, bb.get(9) & 0xFF);
+            } else if ("IDAT".equals(type)) {
+                sawIdat = true;
+            } else if ("IEND".equals(type)) {
+                sawIend = true;
+            }
             pos += 12 + len;
         }
-        assertTrue("Missing IEND chunk", sawIend);
+        assertTrue("Missing IHDR", sawIhdr);
+        assertTrue("Missing IDAT", sawIdat);
+        assertTrue("Missing IEND", sawIend);
+        assertEquals(png.length, pos);
     }
 
     private static byte[] buildCgbiPng(int w, int h, int colorType, byte[] rawIdat) throws IOException {
