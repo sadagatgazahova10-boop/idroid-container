@@ -1,9 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1B: Probe Mesa PanVK (libvulkan_panfrost.so) on Mali-G57 MC2 via gpu-host
 # with M2V_SMALL_FLOOR=1 (512 workgroups, optional shaderOutputLayer), completely rootless.
-# Standalone: requires ONLY adb when run from milestone1-bundle.zip (reads ./build/gpu/).
-set -euo pipefail
+# Standalone & POSIX sh compatible (works in Android mksh/rish, Termux+rish, Linux/macOS+adb).
+# Override transport if needed: IDROID_TRANSPORT=local|rish|adb  RISH=/path/to/rish
+set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 if [ -f "$ROOT_DIR/build/gpu/host/bin/gpu-host" ]; then
@@ -16,56 +17,125 @@ fi
 LOG_DIR="$ROOT_DIR/build/milestone1"
 mkdir -p "$LOG_DIR"
 
-command -v adb >/dev/null 2>&1 || {
-  echo "error: adb not found in PATH. Install Android platform-tools first." >&2
-  exit 1
+adb_cmd() {
+  if [ -n "${ANDROID_SERIAL:-}" ]; then
+    adb -s "$ANDROID_SERIAL" "$@"
+  else
+    adb "$@"
+  fi
 }
 
-ADB_ARGS=()
-[ -n "${ANDROID_SERIAL:-}" ] && ADB_ARGS+=(-s "$ANDROID_SERIAL")
+find_rish() {
+  if [ -n "${RISH:-}" ] && [ -x "$RISH" ]; then echo "$RISH"; return 0; fi
+  if command -v rish >/dev/null 2>&1; then command -v rish; return 0; fi
+  for cand in "$ROOT_DIR/rish" "./rish" "${HOME:-}/rish" "/data/local/tmp/rish"; do
+    if [ -x "$cand" ]; then echo "$cand"; return 0; fi
+  done
+  return 1
+}
 
-if ! adb "${ADB_ARGS[@]}" get-state >/dev/null 2>&1; then
-  echo "error: no authorized Android device found via adb." >&2
-  echo "Enable USB Debugging on your phone, connect via USB, and check: adb devices" >&2
-  exit 1
+TRANSPORT="${IDROID_TRANSPORT:-auto}"
+RISH_BIN=""
+if [ "$TRANSPORT" = "auto" ]; then
+  if [ -x /system/bin/getprop ] || [ -f /system/build.prop ]; then
+    UID_NOW="$(id -u 2>/dev/null || echo 99999)"
+    if [ "$UID_NOW" = "2000" ] || [ "$UID_NOW" = "0" ]; then
+      TRANSPORT="local"
+    elif RISH_BIN="$(find_rish)"; then
+      TRANSPORT="rish"
+    elif command -v adb >/dev/null 2>&1 && adb_cmd get-state >/dev/null 2>&1; then
+      TRANSPORT="adb"
+    else
+      echo "error: running on Android (uid=$UID_NOW) without rish or active adb." >&2
+      echo "Run inside Shizuku rish shell (sh scripts/milestone1/02-probe-panvk.sh), or put rish in PATH." >&2
+      exit 1
+    fi
+  else
+    TRANSPORT="adb"
+  fi
 fi
 
-REQ=(
-  "$GPU_OUT/host/bin/gpu-host"
-  "$GPU_OUT/host/bin/reims-vgpu-compile"
-  "$GPU_OUT/host/lib/libreims_vgpu.so"
-  "$GPU_OUT/driver/libidroid_vulkan.so"
-  "$GPU_OUT/driver/libvulkan_panfrost.so"
-)
-for f in "${REQ[@]}"; do
+case "$TRANSPORT" in
+  local)
+    ;;
+  rish)
+    RISH_BIN="${RISH_BIN:-$(find_rish || true)}"
+    if [ -z "$RISH_BIN" ]; then
+      echo "error: IDROID_TRANSPORT=rish set, but rish binary not found (set RISH=/path/to/rish)." >&2
+      exit 1
+    fi
+    ;;
+  adb)
+    command -v adb >/dev/null 2>&1 || {
+      echo "error: adb not found in PATH. Install Android platform-tools or run on device via rish." >&2
+      exit 1
+    }
+    if ! adb_cmd get-state >/dev/null 2>&1; then
+      echo "error: no authorized Android device found via adb." >&2
+      echo "Enable USB Debugging, connect via USB, and check: adb devices" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "error: unknown IDROID_TRANSPORT=$TRANSPORT (use auto, local, rish, or adb)" >&2
+    exit 1
+    ;;
+esac
+
+dsh() {
+  case "$TRANSPORT" in
+    local) sh -c "$1" ;;
+    rish)  "$RISH_BIN" -c "$1" ;;
+    adb)   adb_cmd shell "$1" ;;
+  esac
+}
+
+dpush() {
+  src="$1"
+  dst="$2"
+  case "$TRANSPORT" in
+    local) cp "$src" "$dst" ;;
+    rish)
+      if ! "$RISH_BIN" -c "cp '$src' '$dst'" 2>/dev/null; then
+        "$RISH_BIN" -c "cat > '$dst'" < "$src"
+      fi
+      ;;
+    adb)   adb_cmd push "$src" "$dst" >/dev/null ;;
+  esac
+}
+
+for rel in \
+  host/bin/gpu-host \
+  host/bin/reims-vgpu-compile \
+  host/lib/libreims_vgpu.so \
+  driver/libidroid_vulkan.so \
+  driver/libvulkan_panfrost.so; do
+  f="$GPU_OUT/$rel"
   if [ ! -f "$f" ]; then
     echo "error: missing $f" >&2
-    echo "Download and unpack milestone1-bundle.zip from GitHub Actions, or build GPU stack with:" >&2
-    echo "  scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools" >&2
-    echo "  RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh lib host" >&2
-    echo "  SKIP_TURNIP=1 PANVK=/path/to/libvulkan_panfrost.so PANVK_NOTICES=/path/to/NOTICE.txt scripts/build-gpu.sh driver" >&2
+    echo "Download and unpack milestone1-bundle.zip from GitHub Actions, or build GPU stack first." >&2
     exit 1
   fi
 done
 
 T="/data/local/tmp/idroid-m1/gpu"
-echo "[1/3] Pushing gpu-host + PanVK driver stack from $GPU_OUT to $T/bin..."
-# gpu-host's use_driver() resolves libidroid_vulkan.so and libadrenotools hooks
-# in the SAME directory as gpu-host (/proc/self/exe), matching Android's nativeLibraryDir.
-adb "${ADB_ARGS[@]}" shell "rm -rf $T/bin $T/lib && mkdir -p $T/bin $T/lib $T/tmp $T/.cache/mesa"
-adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/bin/gpu-host" "$T/bin/gpu-host" >/dev/null
-adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/bin/reims-vgpu-compile" "$T/bin/reims-vgpu-compile" >/dev/null
-adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/bin/libreims_vgpu.so" >/dev/null
-adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/lib/libreims_vgpu.so" >/dev/null
+echo "[1/3] Transport: $TRANSPORT | Staging gpu-host + PanVK stack from $GPU_OUT to $T/bin..."
+# gpu-host use_driver() resolves libidroid_vulkan.so and libadrenotools hooks
+# in the SAME directory as gpu-host (/proc/self/exe), matching Android nativeLibraryDir.
+dsh "rm -rf $T/bin $T/lib && mkdir -p $T/bin $T/lib $T/tmp $T/.cache/mesa"
+dpush "$GPU_OUT/host/bin/gpu-host" "$T/bin/gpu-host"
+dpush "$GPU_OUT/host/bin/reims-vgpu-compile" "$T/bin/reims-vgpu-compile"
+dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/bin/libreims_vgpu.so"
+dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/lib/libreims_vgpu.so"
 for lib in "$GPU_OUT/driver/"*.so; do
   [ -f "$lib" ] || continue
-  adb "${ADB_ARGS[@]}" push "$lib" "$T/bin/$(basename "$lib")" >/dev/null
+  dpush "$lib" "$T/bin/$(basename "$lib")"
 done
-adb "${ADB_ARGS[@]}" shell "chmod 0755 $T/bin/gpu-host $T/bin/reims-vgpu-compile"
+dsh "chmod 0755 $T/bin/gpu-host $T/bin/reims-vgpu-compile"
 
 echo "[2/3] Launching gpu-host probe with PanVK + M2V_SMALL_FLOOR=1..."
 set +e
-adb "${ADB_ARGS[@]}" shell "
+dsh "
   cd $T && rm -f probe.log
   LD_LIBRARY_PATH=$T/bin:$T/lib \
   HOME=$T XDG_CACHE_HOME=$T/.cache \
@@ -106,9 +176,10 @@ adb "${ADB_ARGS[@]}" shell "
   wait \$H 2>/dev/null || true
   cat probe.log
   [ \$OK -eq 1 ]
-" | tee "$LOG_DIR/02-panvk-probe.log"
-RC=${PIPESTATUS[0]}
+" > "$LOG_DIR/02-panvk-probe.log" 2>&1
+RC=$?
 set -e
+cat "$LOG_DIR/02-panvk-probe.log"
 
 echo ""
 if [ "$RC" -eq 0 ]; then
