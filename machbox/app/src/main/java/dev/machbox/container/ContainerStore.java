@@ -94,15 +94,17 @@ final class ContainerStore {
     private void save(List<ContainerRecord> records) throws IOException {
         root.mkdirs();
         JSONArray arr = new JSONArray();
+        String json;
         try {
             for (ContainerRecord r : records) {
                 arr.put(r.toJson());
             }
+            json = arr.toString(2);
         } catch (JSONException e) {
             throw new IOException("Ошибка сериализации списка контейнеров", e);
         }
         File tmp = new File(root, INDEX_NAME + ".tmp");
-        Files.write(tmp.toPath(), arr.toString(2).getBytes(StandardCharsets.UTF_8));
+        Files.write(tmp.toPath(), json.getBytes(StandardCharsets.UTF_8));
         Files.move(tmp.toPath(), indexFile.toPath(),
                 StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
