@@ -90,9 +90,9 @@ esac
 
 dsh() {
   case "$TRANSPORT" in
-    local) sh -c "$1" ;;
-    rish)  "$RISH_BIN" -c "$1" ;;
-    adb)   adb_cmd shell "$1" ;;
+    local) sh -c "$1" < /dev/null ;;
+    rish)  "$RISH_BIN" -c "$1" < /dev/null ;;
+    adb)   adb_cmd shell "$1" < /dev/null ;;
   esac
 }
 
@@ -104,14 +104,17 @@ dpush() {
       cp "$src" "$dst"
       ;;
     rish)
-      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
+      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" < /dev/null 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
         return 0
       fi
-      base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst'"
-      if [ "$("$RISH_BIN" -c "[ -s '$dst' ] && echo __OK__" 2>/dev/null | tr -d "\r" | grep -c "__OK__")" -lt 1 ]; then
-        echo "error: failed to transfer $src -> $dst via rish" >&2
-        exit 1
-      fi
+      ok=0
+      for _try in 1 2; do
+        if [ "$(base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst' && [ -s '$dst' ] && echo __PUSH_OK__" 2>/dev/null | tr -d "\r" | grep -c "__PUSH_OK__")" -ge 1 ]; then
+          ok=1; break
+        fi
+        sleep 0.2
+      done
+      [ "$ok" -eq 1 ] || { echo "error: failed to transfer $src -> $dst via rish" >&2; exit 1; }
       ;;
     adb)
       adb_cmd push "$src" "$dst" >/dev/null

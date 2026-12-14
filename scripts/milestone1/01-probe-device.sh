@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1A: Probe target Android device (Helio G100 / Cortex-A76+A55 / Mali-G57 MC2)
 # Standalone & POSIX sh compatible (works in Android mksh/rish, Termux+rish, Linux/macOS+adb).
-# Note: Shizuku rish may always exit 0 regardless of inner command exit status and may mangle raw
-# binary stdin; therefore rish mode uses base64 transfer + explicit markers instead of raw pipe/rc.
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -40,7 +38,6 @@ if [ "$TRANSPORT" = "auto" ]; then
       TRANSPORT="adb"
     else
       echo "error: running on Android (uid=$UID_NOW) without rish or active adb." >&2
-      echo "Run inside Shizuku rish shell (sh scripts/milestone1/01-probe-device.sh), or put rish in PATH." >&2
       exit 1
     fi
   else
@@ -52,32 +49,22 @@ case "$TRANSPORT" in
   local) ;;
   rish)
     RISH_BIN="${RISH_BIN:-$(find_rish || true)}"
-    if [ -z "$RISH_BIN" ]; then
-      echo "error: IDROID_TRANSPORT=rish set, but rish binary not found (set RISH=/path/to/rish)." >&2
-      exit 1
-    fi
+    [ -n "$RISH_BIN" ] || { echo "error: rish not found (set RISH=/path/to/rish)." >&2; exit 1; }
     ;;
   adb)
-    command -v adb >/dev/null 2>&1 || {
-      echo "error: adb not found in PATH. Install Android platform-tools or run on device via rish." >&2
-      exit 1
-    }
-    if ! adb_cmd get-state >/dev/null 2>&1; then
-      echo "error: no authorized Android device found via adb." >&2
-      exit 1
-    fi
+    command -v adb >/dev/null 2>&1 || { echo "error: adb not found in PATH." >&2; exit 1; }
+    adb_cmd get-state >/dev/null 2>&1 || { echo "error: no authorized Android device found via adb." >&2; exit 1; }
     ;;
   *)
-    echo "error: unknown IDROID_TRANSPORT=$TRANSPORT (use auto, local, rish, or adb)" >&2
-    exit 1
-    ;;
+    echo "error: unknown IDROID_TRANSPORT=$TRANSPORT" >&2; exit 1 ;;
 esac
 
+# Always redirect stdin from /dev/null on non-pipe rish calls so Shizuku never eats pasted terminal commands.
 dsh() {
   case "$TRANSPORT" in
-    local) sh -c "$1" ;;
-    rish)  "$RISH_BIN" -c "$1" ;;
-    adb)   adb_cmd shell "$1" ;;
+    local) sh -c "$1" < /dev/null ;;
+    rish)  "$RISH_BIN" -c "$1" < /dev/null ;;
+    adb)   adb_cmd shell "$1" < /dev/null ;;
   esac
 }
 
@@ -85,24 +72,25 @@ dpush() {
   src="$1"
   dst="$2"
   case "$TRANSPORT" in
-    local)
-      cp "$src" "$dst"
-      ;;
+    local) cp "$src" "$dst" ;;
     rish)
-      # Fast path if shell uid=2000 can directly read src (e.g. /sdcard or /data/local/tmp)
-      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
+      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" < /dev/null 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
         return 0
       fi
-      # Safe path for private app storage (e.g. Termux /data/data/com.termux): base64 avoids PTY binary corruption
-      base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst'"
-      if [ "$("$RISH_BIN" -c "[ -s '$dst' ] && echo __OK__" 2>/dev/null | tr -d "\r" | grep -c "__OK__")" -lt 1 ]; then
+      ok=0
+      for _try in 1 2; do
+        if [ "$(base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst' && [ -s '$dst' ] && echo __PUSH_OK__" 2>/dev/null | tr -d "\r" | grep -c "__PUSH_OK__")" -ge 1 ]; then
+          ok=1
+          break
+        fi
+        sleep 0.2
+      done
+      if [ "$ok" -ne 1 ]; then
         echo "error: failed to transfer $src -> $dst via rish" >&2
         exit 1
       fi
       ;;
-    adb)
-      adb_cmd push "$src" "$dst" >/dev/null
-      ;;
+    adb) adb_cmd push "$src" "$dst" >/dev/null ;;
   esac
 }
 
@@ -113,14 +101,9 @@ elif [ -f "$ROOT_DIR/bin/p0probe" ]; then
   P0PROBE="$ROOT_DIR/bin/p0probe"
 elif [ -f "$ROOT_DIR/spikes/p0probe.c" ]; then
   NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
-  if [ -z "$NDK" ]; then
-    echo "error: prebuilt build/milestone1/p0probe not found and ANDROID_NDK is not set." >&2
-    exit 1
-  fi
+  [ -n "$NDK" ] || { echo "error: prebuilt p0probe not found and ANDROID_NDK not set." >&2; exit 1; }
   HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"
   CC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android33-clang"
-  [ -x "$CC" ] || { echo "error: clang not found at $CC" >&2; exit 1; }
-  echo "[1/3] Building spikes/p0probe.c for Android arm64..."
   "$CC" -O2 -static "$ROOT_DIR/spikes/p0probe.c" -o "$LOG_DIR/p0probe"
   P0PROBE="$LOG_DIR/p0probe"
 else
@@ -132,7 +115,6 @@ echo "[1/3] Transport: $TRANSPORT | p0probe: $P0PROBE"
 echo "[2/3] Staging probe binaries to /data/local/tmp/idroid-m1/..."
 dsh "mkdir -p /data/local/tmp/idroid-m1"
 dpush "$P0PROBE" "/data/local/tmp/idroid-m1/p0probe"
-dsh "chmod 0755 /data/local/tmp/idroid-m1/p0probe"
 
 UNIT_BINS=""
 for t in plainformtest armcapstest; do
@@ -148,28 +130,26 @@ for t in plainformtest armcapstest; do
   done
   if [ -n "$CAND" ]; then
     dpush "$CAND" "/data/local/tmp/idroid-m1/$t"
-    dsh "chmod 0755 /data/local/tmp/idroid-m1/$t"
     UNIT_BINS="$UNIT_BINS $t"
   fi
 done
+dsh "chmod 0755 /data/local/tmp/idroid-m1/p0probe $(for t in $UNIT_BINS; do printf "/data/local/tmp/idroid-m1/%s " "$t"; done)"
 
 echo "[3/3] Running hardware, seccomp & ISA unit probes on device..."
-{
-  echo "=== Device Identity ==="
-  dsh 'printf "model=%s android=%s sdk=%s abi=%s\n" "$(getprop ro.product.model)" "$(getprop ro.build.version.release)" "$(getprop ro.build.version.sdk)" "$(getprop ro.product.cpu.abi)"'
-  dsh 'printf "hardware=%s platform=%s egl=%s vulkan=%s\n" "$(getprop ro.hardware)" "$(getprop ro.board.platform)" "$(getprop ro.hardware.egl)" "$(getprop ro.hardware.vulkan)"'
-  echo "=== /dev/mali0 permissions ==="
-  dsh 'ls -lZ /dev/mali0 2>&1 || ls -l /dev/mali0 2>&1 || true'
-  echo "=== p0probe ==="
-  dsh "/data/local/tmp/idroid-m1/p0probe"
-  if [ -n "$UNIT_BINS" ]; then
-    echo "=== On-device ARM64 unit tests ==="
-    for t in $UNIT_BINS; do
-      printf "%s:\n" "$t"
-      dsh "/data/local/tmp/idroid-m1/$t"
-    done
-  fi
-} > "$LOG_DIR/01-device-probe.log" 2>&1
+dsh "
+  echo '=== Device Identity ==='
+  printf \"model=%s android=%s sdk=%s abi=%s\n\" \"\$(getprop ro.product.model)\" \"\$(getprop ro.build.version.release)\" \"\$(getprop ro.build.version.sdk)\" \"\$(getprop ro.product.cpu.abi)\"
+  printf \"hardware=%s platform=%s egl=%s vulkan=%s\n\" \"\$(getprop ro.hardware)\" \"\$(getprop ro.board.platform)\" \"\$(getprop ro.hardware.egl)\" \"\$(getprop ro.hardware.vulkan)\"
+  echo '=== /dev/mali0 permissions ==='
+  ls -lZ /dev/mali0 2>&1 || ls -l /dev/mali0 2>&1 || true
+  echo '=== p0probe ==='
+  /data/local/tmp/idroid-m1/p0probe
+  echo '=== On-device ARM64 unit tests ==='
+  for t in $UNIT_BINS; do
+    echo \"--- \$t ---\"
+    /data/local/tmp/idroid-m1/\$t
+  done
+" > "$LOG_DIR/01-device-probe.log" 2>&1
 cat "$LOG_DIR/01-device-probe.log"
 
 echo ""
