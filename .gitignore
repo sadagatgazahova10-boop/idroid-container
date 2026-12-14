@@ -1,4 +1,13 @@
-/work/
-/build/
-__pycache__/
+node_modules/
+build/
+dist/
+coverage/
 .DS_Store
+*.log
+.env*
+!.env.example
+machbox/.gradle/
+machbox/app/build/
+machbox/app/src/main/jniLibs/
+machbox/app/src/main/assets/
+

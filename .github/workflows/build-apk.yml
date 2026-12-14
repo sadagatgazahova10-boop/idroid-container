@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 100% Linux (ubuntu-latest) CI pipeline for Machbox Material 3 Android APK (dev.machbox.container).
+# Builds and verifies:
+#  - C++ host unit tests + guest/kioskhost syntax check
+#  - Go fwprep tests (including Phase 2 -minimal & container launchd profile)
+#  - Android ARM64 native binaries: ikernel, fwprep, p0probe, panel JNI, display-relay
+#  - GPU stack: reims-vgpu + gpu-host (with Mali-G57 M2V_SMALL_FLOOR 512 threadgroup cap) + Mesa PanVK
+#  - Machbox Gradle JVM unit tests (bplist00, Mach-O FairPlay, CgBI PNG, ContainerConfig)
+#  - Signed debug APK artifact: Machbox-debug.apk
+name: Build Machbox APK (Linux)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: machbox-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  PANVK_FALLBACK_TAG: v1.6.0
+  PANVK_FALLBACK_ZIP: mali-panvk-27.0.0-devel-r10.zip
+  RVG_COMMITTED_METALLIBS: "1"
+
+jobs:
+  build-machbox-apk:
+    name: Build & Test Machbox APK (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build zip unzip clang lld patch file zlib1g-dev jq
+
+      - name: Setup Android SDK & NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR="$(find "$SDK" -maxdepth 4 -type f -name sdkmanager | head -n 1)"
+          fi
+          test -x "$SDKMGR"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+
+          NDK="$SDK/ndk/$NDK_VERSION"
+          PKGS=()
+          [ -d "$NDK" ] || PKGS+=("ndk;$NDK_VERSION")
+          [ -d "$SDK/platforms/android-35" ] || PKGS+=("platforms;android-35")
+          [ -d "$SDK/build-tools/35.0.0" ] || PKGS+=("build-tools;35.0.0")
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            "$SDKMGR" "${PKGS[@]}"
+          fi
+
+          test -d "$NDK"
+          NDK_BIN="$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)"
+          test -x "$NDK_BIN/aarch64-linux-android33-clang"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Setup Go (for fwprep)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Run C++ host tests, kioskhost syntax check, and Go fwprep tests
+        run: |
+          mkdir -p build/host-ci
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/plainformtest.cpp -o build/host-ci/plainformtest
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/armcapstest.cpp -o build/host-ci/armcapstest
+          ./build/host-ci/plainformtest
+          ./build/host-ci/armcapstest
+          bash guest/kioskhost/build-kioskhost-linux.sh
+          (cd tools/fwprep && ./with-apfs.sh vet ./... && ./with-apfs.sh test -v ./...)
+
+      - name: Build ikernel (Android arm64)
+        run: |
+          scripts/build.sh
+          file build/android/ikernel
+
+      - name: Build fwprep (Android arm64)
+        run: |
+          scripts/build-fwprep.sh android
+          file build/android/fwprep
+
+      - name: Cache GPU Rust sources and Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu-machbox-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: |
+            gpu-machbox-linux-
+            gpu-m1-linux-
+
+      - name: Fetch GPU sources and setup Rust Android target
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
+            rm -rf work/src/libadrenotools
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
+          fi
+          (
+            cd work/src/reims-vgpu
+            rustup toolchain install
+            rustup target add aarch64-linux-android
+          )
+
+      - name: Build reims-vgpu and gpu-host (Mali-G57 small-floor cap, no Xcode)
+        run: |
+          RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh lib host
+          file build/gpu/host/bin/gpu-host build/gpu/host/bin/reims-vgpu-compile build/gpu/host/lib/libreims_vgpu.so
+
+      - name: Download latest Mesa PanVK and build libadrenotools driver stack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/panvk/unpacked"
+          PANVK_URL=""
+          if RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/JimVulkan/mali-panvk/releases/latest" 2>/dev/null)"; then
+            PANVK_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)"
+            PANVK_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty')"
+          fi
+          if [ -z "$PANVK_URL" ] || [ "$PANVK_URL" = "null" ]; then
+            PANVK_TAG="$PANVK_FALLBACK_TAG"
+            PANVK_URL="https://github.com/JimVulkan/mali-panvk/releases/download/$PANVK_FALLBACK_TAG/$PANVK_FALLBACK_ZIP"
+          fi
+          echo "Downloading Mesa PanVK ($PANVK_TAG): $PANVK_URL"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/panvk/panvk.zip" "$PANVK_URL"
+          unzip -q -o "$RUNNER_TEMP/panvk/panvk.zip" -d "$RUNNER_TEMP/panvk/unpacked"
+          PANVK_SO="$(find "$RUNNER_TEMP/panvk/unpacked" -type f -name 'libvulkan_panfrost.so' | head -n 1)"
+          PANVK_NOTICE="$(find "$RUNNER_TEMP/panvk/unpacked" -type f -iname 'NOTICE*' | head -n 1)"
+          test -s "$PANVK_SO"
+          test -s "$PANVK_NOTICE"
+          SKIP_TURNIP=1 \
+          PANVK="$PANVK_SO" \
+          PANVK_NOTICES="$PANVK_NOTICE" \
+          scripts/build-gpu.sh driver
+          ls -la build/gpu/driver
+
+      - name: Run Machbox JVM unit tests & build Machbox-debug.apk
+        run: |
+          chmod +x scripts/build-machbox-apk.sh
+          scripts/build-machbox-apk.sh
+          ls -lh build/apk/Machbox-debug.apk build/apk/Machbox-debug.apk.sha256
+
+      - name: Upload Machbox-debug-apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Machbox-debug-apk
+          path: |
+            build/apk/Machbox-debug.apk
+            build/apk/Machbox-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 30

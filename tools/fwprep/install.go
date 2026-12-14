@@ -77,13 +77,53 @@ const (
 	macCacheDir = "System/Library/dyld"
 )
 
+var minimalKeepLproj = map[string]bool{
+	"Base.lproj":  true,
+	"en.lproj":    true,
+	"en_US.lproj": true,
+	"ru.lproj":    true,
+}
+
+var minimalSkipSystemLibrary = map[string]bool{
+	"AssetsV2":          true,
+	"Audio":             true,
+	"Desktop Pictures":  true,
+	"LinguisticData":    true,
+	"Speech":            true,
+	"Video":             true,
+	"VoiceServices":     true,
+	"Wallpaper":         true,
+}
+
+func minimalSkip(dir string, e apfs.Entry) bool {
+	if e.Type == uint16(types.DT_DIR) {
+		if dir == "" && (e.Name == "Applications" || e.Name == "Developer") {
+			return true
+		}
+		if dir == "System/Library" && minimalSkipSystemLibrary[e.Name] {
+			return true
+		}
+		if strings.HasSuffix(e.Name, ".lproj") && !minimalKeepLproj[e.Name] {
+			return true
+		}
+	}
+	return false
+}
+
 // Only filter the volume that holds the cache. On the phone, writing the symbols
 // just to remove them in prepareCache would cost another 1.25 GB.
 func installEntries(system bool, cacheDir string) entryFilter {
+	return installEntriesFor(system, cacheDir, false)
+}
+
+func installEntriesFor(system bool, cacheDir string, minimal bool) entryFilter {
 	return func(dir string, entries []apfs.Entry) []apfs.Entry {
 		if system && dir == "" {
 			// The APFS driver's placeholder does not belong in the root.
-			return slices.DeleteFunc(entries, func(e apfs.Entry) bool { return e.Name == ".file" })
+			entries = slices.DeleteFunc(entries, func(e apfs.Entry) bool { return e.Name == ".file" })
+		}
+		if minimal {
+			entries = slices.DeleteFunc(entries, func(e apfs.Entry) bool { return minimalSkip(dir, e) })
 		}
 		if cacheDir == "" || dir != cacheDir {
 			return entries
@@ -105,7 +145,11 @@ func installEntries(system bool, cacheDir string) entryFilter {
 // Rebase and rewrite each subcache while its pages are still hot. Waiting for the
 // entire volume to be written can cost a second read of several GB on a phone.
 func installOptions(dest string, system bool, cacheDir string) extractOptions {
-	opts := extractOptions{filter: installEntries(system, cacheDir)}
+	return installOptionsFor(dest, system, cacheDir, false)
+}
+
+func installOptionsFor(dest string, system bool, cacheDir string, minimal bool) extractOptions {
+	opts := extractOptions{filter: installEntriesFor(system, cacheDir, minimal)}
 	if cacheDir != "" {
 		prefix := filepath.Join(dest, cacheDir) + "/"
 		host := HostOptions()
@@ -130,9 +174,22 @@ func install(args []string) error {
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
+	minimal := fl.Bool("minimal", false, "minimal container install (~5-6 GB, skips stock apps, wallpapers, extra locales)")
+	profile := fl.String("profile", "", "launchd profile: full or container (defaults to container when -minimal is set)")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
+	}
+	effectiveProfile := *profile
+	if effectiveProfile == "" {
+		if *minimal {
+			effectiveProfile = profileContainer
+		} else {
+			effectiveProfile = profileFull
+		}
+	}
+	if effectiveProfile != profileFull && effectiveProfile != profileContainer {
+		return fmt.Errorf("unknown profile %q (want %q or %q)", effectiveProfile, profileFull, profileContainer)
 	}
 	fw, ok := firmwares[*device]
 	if !ok {
@@ -209,7 +266,7 @@ func install(args []string) error {
 	if fw.cryptexImage == "" {
 		systemCache = iosCacheDir
 	}
-	err = extract(im, "", *root, installOptions(*root, true, systemCache), progressBytes)
+	err = extract(im, "", *root, installOptionsFor(*root, true, systemCache, *minimal), progressBytes)
 	im.Close()
 	if err != nil {
 		return fmt.Errorf("system volume: %w", err)
@@ -230,7 +287,7 @@ func install(args []string) error {
 			cryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
 			cryptexCache = macCacheDir
 		}
-		err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, cryptexCache), progressBytes)
+		err = extract(im, "", cryptexRoot, installOptionsFor(cryptexRoot, false, cryptexCache, *minimal), progressBytes)
 		im.Close()
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
@@ -286,6 +343,20 @@ func install(args []string) error {
 	}
 	if err := installRegistry(*root, treePath); err != nil {
 		return fmt.Errorf("registry: %w", err)
+	}
+
+	// Persist container/minimal markers before prepareData() so pruneLaunchdCache() picks up the profile.
+	markerDir := filepath.Join(*root, "System/Library/Caches/idroid")
+	if err := os.MkdirAll(markerDir, 0o755); err != nil {
+		return err
+	}
+	if *minimal {
+		if err := os.WriteFile(filepath.Join(markerDir, ".machbox-minimal"), []byte("1\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	if err := writeLaunchdProfile(*root, effectiveProfile); err != nil {
+		return err
 	}
 
 	step("data")

@@ -571,18 +571,43 @@ class Host {
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
     service_ = std::thread([this] { service_loop(); });
-    RgfxDeviceInfo info;
-    memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
+    memcpy(&device_info_, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
+           sizeof device_info_);
+    // Mali-G57 MC2 (and other small-floor GPUs with maxComputeWorkGroupInvocations=512)
+    // cannot execute Metal compute shaders dispatched with 1024-thread threadgroups.
+    // Clamp advertised maxThreadsPerThreadgroup to 512 under M2V_SMALL_FLOOR so Metal
+    // clients and CoreAnimation pick <= 512 threads per threadgroup.
+    bool clamped_tg = false;
+    if (getenv("M2V_SMALL_FLOOR") != nullptr &&
+        device_info_.version == RGFX_DEVICE_INFO_VERSION) {
+      constexpr uint64_t kSmallFloorMaxThreads = 512;
+      for (int i = 0; i < 3; ++i) {
+        if (device_info_.max_threads_per_threadgroup[i] > kSmallFloorMaxThreads) {
+          device_info_.max_threads_per_threadgroup[i] = kSmallFloorMaxThreads;
+          clamped_tg = true;
+        }
+      }
+    }
     // A context's units hold twice the device's largest buffer.
     context_units_ = rgfxContextUnitsFor(
-        info.version == RGFX_DEVICE_INFO_VERSION ? info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH] : 0);
+        device_info_.version == RGFX_DEVICE_INFO_VERSION
+            ? device_info_.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH]
+            : 0);
     say("wire %u, region %llu MiB, features 0x%llx ext 0x%x, taken 0x%llx, device info "
         "version %u",
         RGFX_VERSION, (unsigned long long)(size_ >> 20), (unsigned long long)features_,
-        features_ext_, (unsigned long long)taken_, info.version);
+        features_ext_, (unsigned long long)taken_, device_info_.version);
+    if (clamped_tg) {
+      say("small-floor threadgroup cap active: maxThreadsPerThreadgroup=%llux%llux%llu",
+          (unsigned long long)device_info_.max_threads_per_threadgroup[0],
+          (unsigned long long)device_info_.max_threads_per_threadgroup[1],
+          (unsigned long long)device_info_.max_threads_per_threadgroup[2]);
+    }
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
-        info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+        device_info_.version == RGFX_DEVICE_INFO_VERSION
+            ? device_info_.min_linear_alignment_bgra8
+            : 0);
     perf_.apply_placement();
     return true;
   }
@@ -620,8 +645,10 @@ class Host {
           r.video_caps_size = sizeof(RgfxVideoCaps);
           struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
           memcpy(struct_out.data(), &r, sizeof r);
-          memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
-                 r.device_info_size + r.video_caps_size);
+          memcpy(struct_out.data() + sizeof r, &device_info_, r.device_info_size);
+          memcpy(struct_out.data() + sizeof r + r.device_info_size,
+                 const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET + r.device_info_size,
+                 r.video_caps_size);
           break;
         }
         case gpulink::kOpen:
@@ -1487,8 +1514,14 @@ class Host {
         if (n_in != 0 || rq.struct_in_size != 0 ||
             (rq.struct_out_max != sizeof(RgfxDeviceInfo) && rq.struct_out_max != all))
           return kIOReturnBadArgument;
-        const uint8_t* info = const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET;
-        struct_out.assign(info, info + rq.struct_out_max);
+        struct_out.resize(rq.struct_out_max);
+        memcpy(struct_out.data(), &device_info_, sizeof(RgfxDeviceInfo));
+        if (rq.struct_out_max > sizeof(RgfxDeviceInfo)) {
+          const uint8_t* caps =
+              const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET + sizeof(RgfxDeviceInfo);
+          memcpy(struct_out.data() + sizeof(RgfxDeviceInfo), caps,
+                 rq.struct_out_max - sizeof(RgfxDeviceInfo));
+        }
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodOpenContext: {
@@ -3205,6 +3238,7 @@ class Host {
   int region_fd_ = -1;
   uint64_t features_ = 0, taken_ = 0;
   uint32_t features_ext_ = 0;
+  RgfxDeviceInfo device_info_{};
 
   std::mutex irq_lock_;  // raised_
   std::condition_variable irq_changed_;

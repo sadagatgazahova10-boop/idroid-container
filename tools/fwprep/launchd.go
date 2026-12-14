@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -16,6 +17,37 @@ import (
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
 const launchdPruneVersion = "p1-2-v16\n"
+
+const (
+	profileFull      = "full"
+	profileContainer = "container"
+)
+
+func launchdProfile(root string) string {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/.machbox-profile"))
+	if err != nil {
+		return profileFull
+	}
+	if strings.TrimSpace(string(b)) == profileContainer {
+		return profileContainer
+	}
+	return profileFull
+}
+
+func writeLaunchdProfile(root, profile string) error {
+	dir := filepath.Join(root, "System/Library/Caches/idroid")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, ".machbox-profile"), []byte(profile+"\n"))
+}
+
+func launchdStampFor(profile string) string {
+	if profile == profileContainer {
+		return strings.TrimSuffix(launchdPruneVersion, "\n") + "-container\n"
+	}
+	return launchdPruneVersion
+}
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -417,6 +449,9 @@ func pruneLaunchdCache(root string) error {
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 
+	profile := launchdProfile(root)
+	wantStamp := launchdStampFor(profile)
+
 	_, cacheErr := os.Stat(cachePath)
 	_, origErr := os.Stat(origPath)
 	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
@@ -425,7 +460,7 @@ func pruneLaunchdCache(root string) error {
 	var raw []byte
 	var doc map[string]any
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
 			return nil
 		}
 		var err error
@@ -456,7 +491,7 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
-	pruneLaunchdDocFor(doc, watch)
+	pruneLaunchdDocWithProfile(doc, watch, profile)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -470,7 +505,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -530,9 +565,56 @@ func disabledLabels(watch bool) []string {
 	return append(out, watchDisabledLabels...)
 }
 
-func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
+// Minimal set of iOS daemons kept under the `container` launchd profile (no SpringBoard).
+var containerKeepLabels = map[string]bool{
+	"com.apple.backboardd":                       true,
+	"com.apple.runningboardd":                    true,
+	"com.apple.cfprefsd.xpc.daemon":              true,
+	"com.apple.lsd":                              true,
+	"com.apple.securityd":                        true,
+	"com.apple.trustd":                           true,
+	"com.apple.mDNSResponder":                    true,
+	"com.apple.configd":                          true,
+	"com.apple.mediaserverd":                     true,
+	"com.apple.audio.coreaudiod":                 true,
+	"com.apple.mobile.containermanagerd.system":  true,
+	"com.apple.containermanagerd":                true,
+	"com.apple.installd":                         true,
+	"com.apple.logd":                             true,
+	"com.apple.UserEventAgent-System":            true,
+	"dev.idroid.installd":                        true,
+	"dev.idroid.dns":                             true,
+	"dev.machbox.kioskhost":                      true,
+}
+
+func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWithProfile(doc, false, profileFull) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) {
+	pruneLaunchdDocWithProfile(doc, watch, profileFull)
+}
+
+func pruneLaunchdDocWithProfile(doc map[string]any, watch bool, profile string) {
+	if profile == profileContainer && !watch {
+		if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+			for key, rawJob := range lds {
+				job, ok := rawJob.(map[string]any)
+				if !ok {
+					delete(lds, key)
+					continue
+				}
+				label, _ := job["Label"].(string)
+				if !containerKeepLabels[label] {
+					delete(lds, key)
+				}
+			}
+		}
+		if appex, ok := doc["AppExtensions"].(map[string]any); ok {
+			for key := range appex {
+				delete(appex, key)
+			}
+		}
+		return
+	}
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
@@ -567,7 +649,18 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const kioskHostJobKey = "/System/Library/LaunchDaemons/dev.machbox.kioskhost.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+
+func kioskHostJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.machbox.kioskhost",
+		"ProgramArguments": []any{"/usr/libexec/idroid-kioskhost"},
+		"UserName":         "mobile",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+	}
+}
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -647,15 +740,34 @@ func ownJobs(root string, lds map[string]any) bool {
 		services[service] = true
 		changed = true
 	}
+	if _, kerr := os.Stat(filepath.Join(root, "usr/libexec/idroid-kioskhost")); kerr == nil {
+		kjob := kioskHostJob()
+		if !reflect.DeepEqual(lds[kioskHostJobKey], kjob) {
+			lds[kioskHostJobKey] = kjob
+			changed = true
+		}
+	} else if os.IsNotExist(kerr) && lds[kioskHostJobKey] != nil {
+		delete(lds, kioskHostJobKey)
+		changed = true
+	}
 	return changed
 }
 
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	profile := fl.String("profile", "", "optional launchd profile override: full or container")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *profile != "" {
+		if *profile != profileFull && *profile != profileContainer {
+			return fmt.Errorf("unknown profile %q (want %q or %q)", *profile, profileFull, profileContainer)
+		}
+		if err := writeLaunchdProfile(*root, *profile); err != nil {
+			return err
+		}
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
 	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge

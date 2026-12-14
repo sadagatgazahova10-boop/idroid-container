@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Machbox</string>
+
+    <string name="tab_library">Контейнеры</string>
+    <string name="tab_runtime">Runtime</string>
+    <string name="tab_diagnostics">Диагностика</string>
+
+    <string name="btn_import_ipa">Импорт .ipa</string>
+    <string name="btn_launch">Запустить</string>
+    <string name="btn_settings">Настройки</string>
+    <string name="btn_delete">Удалить контейнер</string>
+    <string name="btn_save">Сохранить</string>
+    <string name="btn_stop">Остановить</string>
+    <string name="btn_copy_log">Скопировать лог</string>
+
+    <string name="library_empty_title">Пока нет контейнеров</string>
+    <string name="library_empty_body">Нажмите «Импорт .ipa», чтобы добавить расшифрованное iOS-приложение. Machbox извлечёт Info.plist, иконку (включая CgBI) и проверит FairPlay (cryptid == 0).</string>
+    <string name="badge_encrypted">Зашифрован App Store (FairPlay)</string>
+    <string name="badge_decrypted">Расшифрован (arm64)</string>
+
+    <string name="sheet_title">Настройки контейнера</string>
+    <string name="sheet_launch_mode">Режим запуска</string>
+    <string name="mode_kiosk">Kiosk Container (без SpringBoard)</string>
+    <string name="mode_direct">Direct-Exec (CLI / тест)</string>
+    <string name="mode_full">Full iOS (SpringBoard)</string>
+    <string name="sheet_graphics">Графика</string>
+    <string name="gfx_panvk">Auto (PanVK Mali-G57)</string>
+    <string name="gfx_cpu">CPU Software</string>
+    <string name="gfx_llvmpipe">llvmpipe (эксперим.)</string>
+    <string name="sheet_surface_ram">Память поверхностей (--surface-ram)</string>
+    <string name="sheet_refresh">Частота кадров (--refresh)</string>
+    <string name="sheet_small_floor">M2V_SMALL_FLOOR=1 (Mali-G57 MC2)</string>
+    <string name="sheet_data_dir">Изолированные данные контейнера</string>
+
+    <string name="runtime_title">Общая iOS-база (Shared Cache)</string>
+    <string name="runtime_status_missing">База iOS не установлена</string>
+    <string name="runtime_status_ready">База iOS готова</string>
+    <string name="runtime_minimal_label">Минимальная установка (-minimal, ~5–6 ГБ)</string>
+    <string name="runtime_minimal_hint">Пропускает встроенные iOS-приложения, обои и лишние локали. Включает профиль launchd container без SpringBoard.</string>
+    <string name="runtime_cpu_flags">Флаги Helio G100: -ldar -nopauth -nolse2 -nolrcpc2</string>
+    <string name="runtime_btn_local_ipsw">Установить из локального .ipsw</string>
+    <string name="runtime_btn_download">Скачать iOS 27.2.1 (iPhone14,7)</string>
+    <string name="runtime_btn_cancel">Отменить установку</string>
+    <string name="runtime_btn_clear">Удалить базу iOS</string>
+
+    <string name="diag_title">Проверка устройства и PanVK в APK</string>
+    <string name="diag_subtitle">Запускает встроенный p0probe, проверку /dev/mali0 и gpu-host + PanVK (M2V_SMALL_FLOOR=1) внутри песочницы untrusted_app без rish и root.</string>
+    <string name="diag_btn_run">Проверить железо и PanVK в APK</string>
+    <string name="diag_status_idle">Нажмите кнопку ниже для запуска диагностики.</string>
+    <string name="diag_status_running">Выполняется проверка p0probe + /dev/mali0 + PanVK…</string>
+    <string name="diag_copied">Лог диагностики скопирован в буфер обмена</string>
+</resources>
