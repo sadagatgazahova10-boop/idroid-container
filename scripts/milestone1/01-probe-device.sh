@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1A: Probe target Android device (Helio G100 / Cortex-A76+A55 / Mali-G57 MC2)
 # Standalone & POSIX sh compatible (works in Android mksh/rish, Termux+rish, Linux/macOS+adb).
-# Uses prebuilt ./build/milestone1/p0probe from milestone1-bundle.zip — no NDK/Go/Rust needed.
-# Override transport if needed: IDROID_TRANSPORT=local|rish|adb  RISH=/path/to/rish
+# Note: Shizuku rish may always exit 0 regardless of inner command exit status and may mangle raw
+# binary stdin; therefore rish mode uses base64 transfer + explicit markers instead of raw pipe/rc.
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -49,8 +49,7 @@ if [ "$TRANSPORT" = "auto" ]; then
 fi
 
 case "$TRANSPORT" in
-  local)
-    ;;
+  local) ;;
   rish)
     RISH_BIN="${RISH_BIN:-$(find_rish || true)}"
     if [ -z "$RISH_BIN" ]; then
@@ -65,7 +64,6 @@ case "$TRANSPORT" in
     }
     if ! adb_cmd get-state >/dev/null 2>&1; then
       echo "error: no authorized Android device found via adb." >&2
-      echo "Enable USB Debugging, connect via USB, and check: adb devices" >&2
       exit 1
     fi
     ;;
@@ -87,13 +85,24 @@ dpush() {
   src="$1"
   dst="$2"
   case "$TRANSPORT" in
-    local) cp "$src" "$dst" ;;
+    local)
+      cp "$src" "$dst"
+      ;;
     rish)
-      if ! "$RISH_BIN" -c "cp '$src' '$dst'" 2>/dev/null; then
-        "$RISH_BIN" -c "cat > '$dst'" < "$src"
+      # Fast path if shell uid=2000 can directly read src (e.g. /sdcard or /data/local/tmp)
+      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
+        return 0
+      fi
+      # Safe path for private app storage (e.g. Termux /data/data/com.termux): base64 avoids PTY binary corruption
+      base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst'"
+      if [ "$("$RISH_BIN" -c "[ -s '$dst' ] && echo __OK__" 2>/dev/null | tr -d "\r" | grep -c "__OK__")" -lt 1 ]; then
+        echo "error: failed to transfer $src -> $dst via rish" >&2
+        exit 1
       fi
       ;;
-    adb)   adb_cmd push "$src" "$dst" >/dev/null ;;
+    adb)
+      adb_cmd push "$src" "$dst" >/dev/null
+      ;;
   esac
 }
 
@@ -106,7 +115,6 @@ elif [ -f "$ROOT_DIR/spikes/p0probe.c" ]; then
   NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
   if [ -z "$NDK" ]; then
     echo "error: prebuilt build/milestone1/p0probe not found and ANDROID_NDK is not set." >&2
-    echo "Download milestone1-bundle.zip from GitHub Actions, or export ANDROID_NDK=/path/to/ndk." >&2
     exit 1
   fi
   HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"

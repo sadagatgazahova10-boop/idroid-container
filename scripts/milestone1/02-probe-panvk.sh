@@ -3,7 +3,7 @@
 # Milestone 1B: Probe Mesa PanVK (libvulkan_panfrost.so) on Mali-G57 MC2 via gpu-host
 # with M2V_SMALL_FLOOR=1 (512 workgroups, optional shaderOutputLayer), completely rootless.
 # Standalone & POSIX sh compatible (works in Android mksh/rish, Termux+rish, Linux/macOS+adb).
-# Override transport if needed: IDROID_TRANSPORT=local|rish|adb  RISH=/path/to/rish
+# Note: Shizuku rish may always exit 0 and mangle binary stdin; uses base64 transfer + explicit status markers.
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -56,8 +56,7 @@ if [ "$TRANSPORT" = "auto" ]; then
 fi
 
 case "$TRANSPORT" in
-  local)
-    ;;
+  local) ;;
   rish)
     RISH_BIN="${RISH_BIN:-$(find_rish || true)}"
     if [ -z "$RISH_BIN" ]; then
@@ -72,7 +71,6 @@ case "$TRANSPORT" in
     }
     if ! adb_cmd get-state >/dev/null 2>&1; then
       echo "error: no authorized Android device found via adb." >&2
-      echo "Enable USB Debugging, connect via USB, and check: adb devices" >&2
       exit 1
     fi
     ;;
@@ -94,13 +92,23 @@ dpush() {
   src="$1"
   dst="$2"
   case "$TRANSPORT" in
-    local) cp "$src" "$dst" ;;
+    local)
+      cp "$src" "$dst"
+      ;;
     rish)
-      if ! "$RISH_BIN" -c "cp '$src' '$dst'" 2>/dev/null; then
-        "$RISH_BIN" -c "cat > '$dst'" < "$src"
+      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
+        return 0
+      fi
+      echo "  transferring $(basename "$src") via base64..."
+      base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst'"
+      if [ "$("$RISH_BIN" -c "[ -s '$dst' ] && echo __OK__" 2>/dev/null | tr -d "\r" | grep -c "__OK__")" -lt 1 ]; then
+        echo "error: failed to transfer $src -> $dst via rish" >&2
+        exit 1
       fi
       ;;
-    adb)   adb_cmd push "$src" "$dst" >/dev/null ;;
+    adb)
+      adb_cmd push "$src" "$dst" >/dev/null
+      ;;
   esac
 }
 
@@ -126,7 +134,7 @@ dsh "rm -rf $T/bin $T/lib && mkdir -p $T/bin $T/lib $T/tmp $T/.cache/mesa"
 dpush "$GPU_OUT/host/bin/gpu-host" "$T/bin/gpu-host"
 dpush "$GPU_OUT/host/bin/reims-vgpu-compile" "$T/bin/reims-vgpu-compile"
 dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/bin/libreims_vgpu.so"
-dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/lib/libreims_vgpu.so"
+dsh "cp $T/bin/libreims_vgpu.so $T/lib/libreims_vgpu.so"
 for lib in "$GPU_OUT/driver/"*.so; do
   [ -f "$lib" ] || continue
   dpush "$lib" "$T/bin/$(basename "$lib")"
@@ -174,18 +182,17 @@ dsh "
   done
   kill -9 \$H 2>/dev/null || true
   wait \$H 2>/dev/null || true
-  cat probe.log
-  [ \$OK -eq 1 ]
+  cat probe.log 2>/dev/null || true
+  echo \"__PANVK_PROBE_OK__=\$OK\"
 " > "$LOG_DIR/02-panvk-probe.log" 2>&1
-RC=$?
 set -e
 cat "$LOG_DIR/02-panvk-probe.log"
 
 echo ""
-if [ "$RC" -eq 0 ]; then
+if tr -d "\r" < "$LOG_DIR/02-panvk-probe.log" | grep -q "^__PANVK_PROBE_OK__=1$"; then
   echo "[3/3] PanVK probe PASSED! Saved log to $LOG_DIR/02-panvk-probe.log"
 else
-  echo "[3/3] PanVK probe did NOT reach 'gpu-host: listening on @idroid-m1-probe' (exit=$RC)."
+  echo "[3/3] PanVK probe FAILED (did not reach 'gpu-host: listening on @idroid-m1-probe')."
   echo "Saved diagnostic log to $LOG_DIR/02-panvk-probe.log — send this log so we can tune Mali/PanVK or fallback."
-  exit "$RC"
+  exit 1
 fi

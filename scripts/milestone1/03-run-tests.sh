@@ -2,12 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1C: Direct-Exec guest verification via ikernel (0 daemons, no launchd/SpringBoard).
 # Standalone & POSIX sh compatible (works in Android mksh/rish, Termux+rish, Linux/macOS+adb).
-#
-# Prerequisites on device:
-#   - Minimal or full prepared iOS root at $IDROID_ROOT (default /data/local/tmp/idroid/root)
-#     prepared with: fwprep cache -ldar -nopauth -nolse2 -nolrcpc2 <cache_dir>
-#   - Set SKIP_GPU=1 to run CPU/ISA tests only.
-#   - Override transport if needed: IDROID_TRANSPORT=local|rish|adb  RISH=/path/to/rish
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -68,7 +62,6 @@ if [ "$TRANSPORT" = "auto" ]; then
       TRANSPORT="adb"
     else
       echo "error: running on Android (uid=$UID_NOW) without rish or active adb." >&2
-      echo "Run inside Shizuku rish shell (sh scripts/milestone1/03-run-tests.sh), or put rish in PATH." >&2
       exit 1
     fi
   else
@@ -77,24 +70,17 @@ if [ "$TRANSPORT" = "auto" ]; then
 fi
 
 case "$TRANSPORT" in
-  local)
-    ;;
+  local) ;;
   rish)
     RISH_BIN="${RISH_BIN:-$(find_rish || true)}"
     if [ -z "$RISH_BIN" ]; then
-      echo "error: IDROID_TRANSPORT=rish set, but rish binary not found (set RISH=/path/to/rish)." >&2
+      echo "error: IDROID_TRANSPORT=rish set, but rish binary not found." >&2
       exit 1
     fi
     ;;
   adb)
-    command -v adb >/dev/null 2>&1 || {
-      echo "error: adb not found in PATH." >&2
-      exit 1
-    }
-    if ! adb_cmd get-state >/dev/null 2>&1; then
-      echo "error: no authorized Android device found via adb." >&2
-      exit 1
-    fi
+    command -v adb >/dev/null 2>&1 || { echo "error: adb not found in PATH." >&2; exit 1; }
+    adb_cmd get-state >/dev/null 2>&1 || { echo "error: no authorized Android device found via adb." >&2; exit 1; }
     ;;
   *)
     echo "error: unknown IDROID_TRANSPORT=$TRANSPORT (use auto, local, rish, or adb)" >&2
@@ -114,13 +100,22 @@ dpush() {
   src="$1"
   dst="$2"
   case "$TRANSPORT" in
-    local) cp "$src" "$dst" ;;
+    local)
+      cp "$src" "$dst"
+      ;;
     rish)
-      if ! "$RISH_BIN" -c "cp '$src' '$dst'" 2>/dev/null; then
-        "$RISH_BIN" -c "cat > '$dst'" < "$src"
+      if [ "$("$RISH_BIN" -c "if [ -r '$src' ]; then cp '$src' '$dst' && echo __CP_OK__; fi" 2>/dev/null | tr -d "\r" | grep -c "__CP_OK__")" -ge 1 ]; then
+        return 0
+      fi
+      base64 "$src" | "$RISH_BIN" -c "base64 -d > '$dst'"
+      if [ "$("$RISH_BIN" -c "[ -s '$dst' ] && echo __OK__" 2>/dev/null | tr -d "\r" | grep -c "__OK__")" -lt 1 ]; then
+        echo "error: failed to transfer $src -> $dst via rish" >&2
+        exit 1
       fi
       ;;
-    adb)   adb_cmd push "$src" "$dst" >/dev/null ;;
+    adb)
+      adb_cmd push "$src" "$dst" >/dev/null
+      ;;
   esac
 }
 
@@ -130,7 +125,7 @@ SKIP_GPU="${SKIP_GPU:-0}"
 
 [ -f "$IKERNEL" ] || { echo "error: ikernel missing at $IKERNEL" >&2; exit 1; }
 
-if ! dsh "[ -d '$ROOT/usr/lib' ]" >/dev/null 2>&1; then
+if [ "$(dsh "[ -d '$ROOT/usr/lib' ] && echo __ROOT_OK__" 2>/dev/null | tr -d "\r" | grep -c "__ROOT_OK__")" -lt 1 ]; then
   echo "error: prepared iOS root not found at $ROOT on device." >&2
   echo "Prepare it first with fwprep (build/android/fwprep or build/host/fwprep) and set IDROID_ROOT if elsewhere." >&2
   exit 1
@@ -158,11 +153,12 @@ run_direct() {
   name="$1"
   echo "=== Direct-Exec: $name (0 daemons) ==="
   set +e
-  dsh "rm -rf $T/scratch/* && $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 /usr/local/bin/$name" > "$LOG_DIR/03-$name.log" 2>&1
-  rc=$?
+  dsh "rm -rf $T/scratch/* && $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 /usr/local/bin/$name; echo __GUEST_RC__=\$?" > "$LOG_DIR/03-$name.log" 2>&1
   set -e
   cat "$LOG_DIR/03-$name.log"
-  return "$rc"
+  if ! tr -d "\r" < "$LOG_DIR/03-$name.log" | grep -q "^__GUEST_RC__=0$"; then
+    return 1
+  fi
 }
 
 echo "[2/4] Running CPU / ARMv8.2-A ISA guest tests..."
@@ -205,7 +201,7 @@ dsh "rm -rf $T/gpu/bin $T/gpu/lib && mkdir -p $T/gpu/bin $T/gpu/lib $T/gpu/tmp $
 dpush "$GPU_OUT/host/bin/gpu-host" "$T/gpu/bin/gpu-host"
 dpush "$GPU_OUT/host/bin/reims-vgpu-compile" "$T/gpu/bin/reims-vgpu-compile"
 dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/gpu/bin/libreims_vgpu.so"
-dpush "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/gpu/lib/libreims_vgpu.so"
+dsh "cp $T/gpu/bin/libreims_vgpu.so $T/gpu/lib/libreims_vgpu.so"
 for lib in "$GPU_OUT/driver/"*.so; do
   [ -f "$lib" ] || continue
   dpush "$lib" "$T/gpu/bin/$(basename "$lib")"
@@ -220,8 +216,8 @@ if [ -d "$GPU_OUT/bundle/reims-graphics.bundle" ]; then
       cp -R "$GPU_OUT/bundle/reims-graphics.bundle/." "$B/"
       ;;
     rish)
-      (cd "$GPU_OUT/bundle/reims-graphics.bundle" && COPYFILE_DISABLE=1 tar cf - .) \
-        | "$RISH_BIN" -c "tar xf - -C '$B'"
+      (cd "$GPU_OUT/bundle/reims-graphics.bundle" && COPYFILE_DISABLE=1 tar cf - . | base64) \
+        | "$RISH_BIN" -c "base64 -d | tar xf - -C '$B'"
       ;;
     adb)
       (cd "$GPU_OUT/bundle/reims-graphics.bundle" && COPYFILE_DISABLE=1 tar cf - .) \
@@ -259,8 +255,9 @@ dsh "
   done
   if [ \$READY -ne 1 ]; then
     echo 'gpu-host failed to start:'
-    cat m1-host.log
+    cat m1-host.log 2>/dev/null || true
     kill \$H 2>/dev/null || true
+    echo __METAL_RC__=1
     exit 1
   fi
   RC=0
@@ -273,13 +270,14 @@ dsh "
   done
   kill \$H 2>/dev/null || true
   wait \$H 2>/dev/null || true
-  exit \$RC
+  echo __METAL_RC__=\$RC
 " > "$LOG_DIR/03-metal.log" 2>&1
-RC=$?
 set -e
 cat "$LOG_DIR/03-metal.log"
 
 dsh "cat $T/gpu/m1-host.log" > "$LOG_DIR/03-gpu-host.log" 2>/dev/null || true
-[ "$RC" -eq 0 ] || exit "$RC"
+if ! tr -d "\r" < "$LOG_DIR/03-metal.log" | grep -q "^__METAL_RC__=0$"; then
+  exit 1
+fi
 echo ""
 echo "Milestone 1 PASSED! Logs saved under $LOG_DIR/"
