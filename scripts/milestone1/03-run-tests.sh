@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1C: Direct-Exec guest verification via ikernel (0 daemons, no launchd/SpringBoard).
-# Standalone: requires ONLY adb when run from milestone1-bundle.zip.
+# Standalone: requires ONLY adb when run from milestone1-bundle.zip (reads ./build/).
 #
 # Prerequisites on device:
 #   - Minimal or full prepared iOS root at $IDROID_ROOT (default /data/local/tmp/idroid/root)
@@ -10,18 +10,32 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-if [ -d "$ROOT_DIR/bin" ] && [ ! -d "$ROOT_DIR/.git" ]; then
-  BIN_DIR="$ROOT_DIR/bin"
-  GUEST_DIR="$ROOT_DIR/bin/guest"
-  GPU_OUT="$ROOT_DIR/gpu"
-  LOG_DIR="$ROOT_DIR/milestone1-logs"
-else
-  BIN_DIR="$ROOT_DIR/build/android"
-  GUEST_DIR="$ROOT_DIR/build/guest"
-  GPU_OUT="$ROOT_DIR/build/gpu"
-  LOG_DIR="$ROOT_DIR/build/milestone1"
-fi
+LOG_DIR="$ROOT_DIR/build/milestone1"
 mkdir -p "$LOG_DIR"
+
+if [ -f "$ROOT_DIR/build/android/ikernel" ]; then
+  IKERNEL="$ROOT_DIR/build/android/ikernel"
+elif [ -f "$ROOT_DIR/bin/ikernel" ]; then
+  IKERNEL="$ROOT_DIR/bin/ikernel"
+else
+  IKERNEL="$ROOT_DIR/build/android/ikernel"
+fi
+
+if [ -d "$ROOT_DIR/build/guest" ]; then
+  GUEST_DIR="$ROOT_DIR/build/guest"
+elif [ -d "$ROOT_DIR/bin/guest" ]; then
+  GUEST_DIR="$ROOT_DIR/bin/guest"
+else
+  GUEST_DIR="$ROOT_DIR/build/guest"
+fi
+
+if [ -f "$ROOT_DIR/build/gpu/host/bin/gpu-host" ]; then
+  GPU_OUT="$ROOT_DIR/build/gpu"
+elif [ -f "$ROOT_DIR/gpu/host/bin/gpu-host" ]; then
+  GPU_OUT="$ROOT_DIR/gpu"
+else
+  GPU_OUT="$ROOT_DIR/build/gpu"
+fi
 
 command -v adb >/dev/null 2>&1 || {
   echo "error: adb not found in PATH." >&2
@@ -40,12 +54,11 @@ ROOT="${IDROID_ROOT:-/data/local/tmp/idroid/root}"
 T="/data/local/tmp/idroid-m1"
 SKIP_GPU="${SKIP_GPU:-0}"
 
-IKERNEL="$BIN_DIR/ikernel"
 [ -f "$IKERNEL" ] || { echo "error: ikernel missing at $IKERNEL" >&2; exit 1; }
 
 if ! adb "${ADB_ARGS[@]}" shell "[ -d '$ROOT/usr/lib' ]" >/dev/null 2>&1; then
   echo "error: prepared iOS root not found at $ROOT on device." >&2
-  echo "Prepare it first with fwprep (bin/fwprep-android or bin/fwprep-linux) and set IDROID_ROOT if elsewhere." >&2
+  echo "Prepare it first with fwprep (build/android/fwprep or build/host/fwprep) and set IDROID_ROOT if elsewhere." >&2
   exit 1
 fi
 
@@ -100,6 +113,26 @@ if [ ! -f "$GUEST_DIR/metaldev" ] && [ ! -f "$GUEST_DIR/metaltri" ]; then
 fi
 
 echo "[4/4] Running Metal-over-PanVK tests (metaldev, metaltri)..."
+for f in \
+  "$GPU_OUT/host/bin/gpu-host" \
+  "$GPU_OUT/host/bin/reims-vgpu-compile" \
+  "$GPU_OUT/host/lib/libreims_vgpu.so" \
+  "$GPU_OUT/driver/libidroid_vulkan.so" \
+  "$GPU_OUT/driver/libvulkan_panfrost.so"; do
+  [ -f "$f" ] || { echo "error: missing GPU binary $f" >&2; exit 1; }
+done
+
+adb "${ADB_ARGS[@]}" shell "rm -rf $T/gpu/bin $T/gpu/lib && mkdir -p $T/gpu/bin $T/gpu/lib $T/gpu/tmp $T/gpu/.cache/mesa"
+adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/bin/gpu-host" "$T/gpu/bin/gpu-host" >/dev/null
+adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/bin/reims-vgpu-compile" "$T/gpu/bin/reims-vgpu-compile" >/dev/null
+adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/gpu/bin/libreims_vgpu.so" >/dev/null
+adb "${ADB_ARGS[@]}" push "$GPU_OUT/host/lib/libreims_vgpu.so" "$T/gpu/lib/libreims_vgpu.so" >/dev/null
+for lib in "$GPU_OUT/driver/"*.so; do
+  [ -f "$lib" ] || continue
+  adb "${ADB_ARGS[@]}" push "$lib" "$T/gpu/bin/$(basename "$lib")" >/dev/null
+done
+adb "${ADB_ARGS[@]}" shell "chmod 0755 $T/gpu/bin/gpu-host $T/gpu/bin/reims-vgpu-compile"
+
 if [ -d "$GPU_OUT/bundle/reims-graphics.bundle" ]; then
   B="$ROOT/System/Library/Extensions/reims-graphics.bundle"
   adb "${ADB_ARGS[@]}" shell "mkdir -p $B/_CodeSignature"
@@ -109,26 +142,31 @@ fi
 
 adb "${ADB_ARGS[@]}" shell "
   cd $T/gpu && rm -f m1-host.log
-  LD_LIBRARY_PATH=$T/gpu/lib \
-  HOME=$T/gpu TMPDIR=$T/gpu/tmp \
-  MESA_SHADER_CACHE_DIR=$T/gpu/cache \
+  LD_LIBRARY_PATH=$T/gpu/bin:$T/gpu/lib \
+  HOME=$T/gpu XDG_CACHE_HOME=$T/gpu/.cache \
+  TMPDIR=$T/gpu/tmp \
+  MESA_SHADER_CACHE_DIR=$T/gpu/.cache/mesa \
   MESA_SHADER_CACHE_MAX_SIZE=512M \
-  MESA_VK_ENABLE_SUBMIT_THREAD=1 \
-  IDROID_VULKAN_DRIVER_DIR=$T/gpu/driver/ \
-  IDROID_VULKAN_HOOK_DIR=$T/gpu/driver/ \
-  IDROID_VULKAN_DRIVER_NAME=libvulkan_panfrost.so \
-  PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
   M2V_SMALL_FLOOR=1 \
-  $T/gpu/bin/gpu-host --driver $T/gpu/driver --surface-ram 512 -v @idroid-m1-gpu > m1-host.log 2>&1 < /dev/null &
+  $T/gpu/bin/gpu-host \
+    --env IDROID_VULKAN_DRIVER_NAME=libvulkan_panfrost.so \
+    --env PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+    --env MESA_VK_ENABLE_SUBMIT_THREAD=1 \
+    --driver $T/gpu/bin \
+    --surface-ram 512 \
+    -v @idroid-m1-gpu > m1-host.log 2>&1 < /dev/null &
   H=\$!
+  READY=0
   i=0
-  while [ \$i -lt 100 ]; do
-    grep -q 'listening on' m1-host.log 2>/dev/null && break
-    kill -0 \$H 2>/dev/null || break
+  while [ \$i -lt 150 ]; do
+    SAID=0
+    grep -q 'gpu-host: listening on @idroid-m1-gpu' m1-host.log 2>/dev/null && SAID=1
+    if ! kill -0 \$H 2>/dev/null; then break; fi
+    if [ \$SAID -eq 1 ]; then READY=1; break; fi
     sleep 0.1
     i=\$((i+1))
   done
-  if ! grep -q 'listening on' m1-host.log 2>/dev/null; then
+  if [ \$READY -ne 1 ]; then
     echo 'gpu-host failed to start:'
     cat m1-host.log
     kill \$H 2>/dev/null || true

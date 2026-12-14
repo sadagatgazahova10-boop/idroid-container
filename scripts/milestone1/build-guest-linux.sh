@@ -84,7 +84,13 @@ exports:
       - _puts
       - _getpid
       - _sysctlbyname
+      - _memset
+      - _memcpy
+      - _bzero
+      - _exit
       - ___assert_rtn
+      - ___stack_chk_fail
+      - ___stack_chk_guard
       - dyld_stub_binder
 ...
 EOF
@@ -97,7 +103,7 @@ build_one() {
   local bin="$OUT/$name"
   echo "Cross-compiling $name (arm64-apple-ios17.0 Mach-O)..."
   clang --target=arm64-apple-ios17.0 -march=armv8.3-a+pauth+rcpc+sha3 -O1 \
-    -nostdinc -isystem "$SDK/usr/include" \
+    -fno-stack-protector -nostdinc -isystem "$SDK/usr/include" \
     -c "$src" -o "$obj"
   ld64.lld -arch arm64 -platform_version ios 17.0 17.0 \
     -syslibroot "$SDK" -L"$SDK/usr/lib" -lSystem \

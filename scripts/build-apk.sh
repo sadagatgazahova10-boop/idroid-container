@@ -113,7 +113,7 @@ else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
 # The licenses of Turnip and libadrenotools, where the package carries them (above).
-if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ] || [ -f "$O/lib/arm64-v8a/libvulkan_panfrost.so" ]; then
   mkdir -p "$O/assets"
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)

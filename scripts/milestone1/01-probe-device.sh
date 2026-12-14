@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1A: Probe target Android device (Helio G100 / Cortex-A76+A55 / Mali-G57 MC2)
-# Standalone: requires ONLY adb when run from milestone1-bundle.zip (uses prebuilt bin/p0probe).
-# Falls back to compiling spikes/p0probe.c with ANDROID_NDK if no prebuilt binary is present.
+# Standalone: requires ONLY adb when run from milestone1-bundle.zip (uses ./build/milestone1/p0probe).
+# Falls back to compiling spikes/p0probe.c with ANDROID_NDK only if no prebuilt binary is present.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-if [ -d "$ROOT_DIR/bin" ] && [ ! -d "$ROOT_DIR/.git" ]; then
-  LOG_DIR="$ROOT_DIR/milestone1-logs"
-else
-  LOG_DIR="$ROOT_DIR/build/milestone1"
-fi
+LOG_DIR="$ROOT_DIR/build/milestone1"
 mkdir -p "$LOG_DIR"
 
 command -v adb >/dev/null 2>&1 || {
@@ -28,15 +24,15 @@ if ! adb "${ADB_ARGS[@]}" get-state >/dev/null 2>&1; then
 fi
 
 P0PROBE=""
-if [ -f "$ROOT_DIR/bin/p0probe" ]; then
-  P0PROBE="$ROOT_DIR/bin/p0probe"
-elif [ -f "$ROOT_DIR/build/milestone1/p0probe" ]; then
+if [ -f "$ROOT_DIR/build/milestone1/p0probe" ]; then
   P0PROBE="$ROOT_DIR/build/milestone1/p0probe"
+elif [ -f "$ROOT_DIR/bin/p0probe" ]; then
+  P0PROBE="$ROOT_DIR/bin/p0probe"
 elif [ -f "$ROOT_DIR/spikes/p0probe.c" ]; then
   NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
   if [ -z "$NDK" ]; then
-    echo "error: prebuilt bin/p0probe not found and ANDROID_NDK is not set." >&2
-    echo "Either download milestone1-bundle.zip from GitHub Actions, or export ANDROID_NDK=/path/to/ndk." >&2
+    echo "error: prebuilt build/milestone1/p0probe not found and ANDROID_NDK is not set." >&2
+    echo "Download milestone1-bundle.zip from GitHub Actions, or export ANDROID_NDK=/path/to/ndk." >&2
     exit 1
   fi
   HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"
@@ -46,7 +42,7 @@ elif [ -f "$ROOT_DIR/spikes/p0probe.c" ]; then
   "$CC" -O2 -static "$ROOT_DIR/spikes/p0probe.c" -o "$LOG_DIR/p0probe"
   P0PROBE="$LOG_DIR/p0probe"
 else
-  echo "error: p0probe binary not found under $ROOT_DIR/bin/p0probe" >&2
+  echo "error: p0probe binary not found under $ROOT_DIR/build/milestone1/p0probe" >&2
   exit 1
 fi
 
@@ -58,8 +54,18 @@ adb "${ADB_ARGS[@]}" shell "chmod 0755 /data/local/tmp/idroid-m1/p0probe"
 
 UNIT_BINS=()
 for t in plainformtest armcapstest; do
-  if [ -f "$ROOT_DIR/bin/host-tests/$t" ]; then
-    adb "${ADB_ARGS[@]}" push "$ROOT_DIR/bin/host-tests/$t" "/data/local/tmp/idroid-m1/$t" >/dev/null
+  CAND=""
+  for p in \
+    "$ROOT_DIR/build/milestone1/host-tests/$t" \
+    "$ROOT_DIR/build/host/$t" \
+    "$ROOT_DIR/bin/host-tests/$t"; do
+    if [ -f "$p" ]; then
+      CAND="$p"
+      break
+    fi
+  done
+  if [ -n "$CAND" ]; then
+    adb "${ADB_ARGS[@]}" push "$CAND" "/data/local/tmp/idroid-m1/$t" >/dev/null
     adb "${ADB_ARGS[@]}" shell "chmod 0755 /data/local/tmp/idroid-m1/$t"
     UNIT_BINS+=("$t")
   fi
@@ -77,7 +83,7 @@ echo "[3/3] Running hardware, seccomp & ISA unit probes on device..."
   if [ "${#UNIT_BINS[@]}" -gt 0 ]; then
     echo "=== On-device ARM64 unit tests ==="
     for t in "${UNIT_BINS[@]}"; do
-      printf "%s: " "$t"
+      printf "%s:\n" "$t"
       adb "${ADB_ARGS[@]}" shell "/data/local/tmp/idroid-m1/$t"
     done
   fi
