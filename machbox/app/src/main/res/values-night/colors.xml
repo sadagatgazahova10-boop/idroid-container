@@ -11,7 +11,19 @@
     <color name="md_theme_surface">#0B1120</color>
     <color name="md_theme_onSurface">#F1F5F9</color>
     <color name="md_theme_onSurfaceVariant">#94A3B8</color>
+
     <color name="status_ok">#4ADE80</color>
+    <color name="status_ok_container">#14532D</color>
+    <color name="status_on_ok_container">#DCFCE7</color>
+
     <color name="status_warn">#FBBF24</color>
+    <color name="status_warn_container">#78350F</color>
+    <color name="status_on_warn_container">#FEF3C7</color>
+
     <color name="status_error">#F87171</color>
+    <color name="status_error_container">#7F1D1D</color>
+    <color name="status_on_error_container">#FEE2E2</color>
+
+    <color name="status_neutral_container">#1E293B</color>
+    <color name="status_on_neutral_container">#CBD5E1</color>
 </resources>

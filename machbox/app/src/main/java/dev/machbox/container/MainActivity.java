@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.widget.ImageView;
 import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -36,10 +37,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Machbox main Material 3 shell with 3 focused tabs:
+ * Machbox Material 3 main shell with 3 tabs:
  *  1. Контейнеры (imported .ipa library + SAF importer + BottomSheet settings)
- *  2. Runtime (shared iOS base cache with -minimal and Helio G100 flags)
- *  3. Диагностика (in-APK p0probe + /dev/mali0 + PanVK gpu-host verification)
+ *  2. База iOS (shared iOS base cache with compact -minimal install + collapsible log)
+ *  3. Диагностика (3 clear status badges + collapsible technical log for p0probe/mali0/PanVK)
  */
 public final class MainActivity extends AppCompatActivity implements ContainerAdapter.Listener {
     private final ExecutorService ioPool = Executors.newCachedThreadPool();
@@ -59,6 +60,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private LinearProgressIndicator importProgress;
 
     // Runtime views
+    private TextView badgeRuntimeStatus;
     private TextView txtRuntimeStatus;
     private MaterialSwitch swRuntimeMinimal;
     private LinearProgressIndicator progressRuntime;
@@ -67,13 +69,21 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private MaterialButton btnRuntimeDownload;
     private MaterialButton btnRuntimeCancel;
     private MaterialButton btnRuntimeClear;
+    private View boxRuntimeDetails;
+    private ImageView imgRuntimeChevron;
     private TextView txtRuntimeLog;
+    private boolean runtimeDetailsExpanded;
 
     // Diagnostics views
     private MaterialButton btnRunDiag;
     private LinearProgressIndicator progressDiag;
-    private TextView txtDiagVerdict;
+    private TextView badgeDiagCpu;
+    private TextView badgeDiagMali;
+    private TextView badgeDiagPanvk;
+    private View boxDiagDetails;
+    private ImageView imgDiagChevron;
     private TextView txtDiagLog;
+    private boolean diagDetailsExpanded;
     private String lastDiagLog = "";
 
     private final ActivityResultLauncher<String[]> pickIpaLauncher =
@@ -103,6 +113,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
 
         refreshLibrary();
         refreshRuntimeStatus();
+        resetDiagBadges();
     }
 
     private void setupLibraryPane() {
@@ -118,6 +129,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     }
 
     private void setupRuntimePane() {
+        badgeRuntimeStatus = findViewById(R.id.badge_runtime_status);
         txtRuntimeStatus = findViewById(R.id.txt_runtime_status);
         swRuntimeMinimal = findViewById(R.id.sw_runtime_minimal);
         progressRuntime = findViewById(R.id.progress_runtime);
@@ -126,7 +138,17 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
         btnRuntimeDownload = findViewById(R.id.btn_runtime_download);
         btnRuntimeCancel = findViewById(R.id.btn_runtime_cancel);
         btnRuntimeClear = findViewById(R.id.btn_runtime_clear);
+        boxRuntimeDetails = findViewById(R.id.box_runtime_details);
+        imgRuntimeChevron = findViewById(R.id.img_runtime_details_chevron);
         txtRuntimeLog = findViewById(R.id.txt_runtime_log);
+
+        View toggleRow = findViewById(R.id.row_runtime_details_toggle);
+        toggleRow.setOnClickListener(v -> {
+            runtimeDetailsExpanded = !runtimeDetailsExpanded;
+            boxRuntimeDetails.setVisibility(runtimeDetailsExpanded ? View.VISIBLE : View.GONE);
+            imgRuntimeChevron.setImageResource(
+                    runtimeDetailsExpanded ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
+        });
 
         btnRuntimeLocalIpsw.setOnClickListener(v -> pickIpswLauncher.launch(new String[]{"*/*"}));
         btnRuntimeDownload.setOnClickListener(v -> startRuntimeDownload());
@@ -137,9 +159,21 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private void setupDiagnosticsPane() {
         btnRunDiag = findViewById(R.id.btn_run_diagnostics);
         progressDiag = findViewById(R.id.progress_diag);
-        txtDiagVerdict = findViewById(R.id.txt_diag_verdict);
+        badgeDiagCpu = findViewById(R.id.badge_diag_cpu);
+        badgeDiagMali = findViewById(R.id.badge_diag_mali);
+        badgeDiagPanvk = findViewById(R.id.badge_diag_panvk);
+        boxDiagDetails = findViewById(R.id.box_diag_details);
+        imgDiagChevron = findViewById(R.id.img_diag_details_chevron);
         txtDiagLog = findViewById(R.id.txt_diag_log);
         MaterialButton btnCopy = findViewById(R.id.btn_copy_diag_log);
+
+        View toggleRow = findViewById(R.id.row_diag_details_toggle);
+        toggleRow.setOnClickListener(v -> {
+            diagDetailsExpanded = !diagDetailsExpanded;
+            boxDiagDetails.setVisibility(diagDetailsExpanded ? View.VISIBLE : View.GONE);
+            imgDiagChevron.setImageResource(
+                    diagDetailsExpanded ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
+        });
 
         btnRunDiag.setOnClickListener(v -> runHardwareDiagnostics());
         btnCopy.setOnClickListener(v -> {
@@ -188,8 +222,38 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     }
 
     private void refreshRuntimeStatus() {
+        boolean ready = runtime.isReady();
+        if (ready) {
+            ContainerAdapter.styleBadge(this, badgeRuntimeStatus,
+                    getString(R.string.runtime_badge_ready),
+                    R.color.status_ok_container, R.color.status_on_ok_container);
+        } else {
+            ContainerAdapter.styleBadge(this, badgeRuntimeStatus,
+                    getString(R.string.runtime_badge_missing),
+                    R.color.status_neutral_container, R.color.status_on_neutral_container);
+        }
         txtRuntimeStatus.setText(runtime.statusSummary());
-        btnRuntimeClear.setVisibility(runtime.isReady() ? View.VISIBLE : View.GONE);
+        btnRuntimeClear.setVisibility(ready ? View.VISIBLE : View.GONE);
+    }
+
+    private void resetDiagBadges() {
+        String idle = getString(R.string.diag_badge_idle);
+        ContainerAdapter.styleBadge(this, badgeDiagCpu, idle,
+                R.color.status_neutral_container, R.color.status_on_neutral_container);
+        ContainerAdapter.styleBadge(this, badgeDiagMali, idle,
+                R.color.status_neutral_container, R.color.status_on_neutral_container);
+        ContainerAdapter.styleBadge(this, badgeDiagPanvk, idle,
+                R.color.status_neutral_container, R.color.status_on_neutral_container);
+    }
+
+    private void setDiagBadgesRunning() {
+        String running = getString(R.string.diag_badge_running);
+        ContainerAdapter.styleBadge(this, badgeDiagCpu, running,
+                R.color.status_warn_container, R.color.status_on_warn_container);
+        ContainerAdapter.styleBadge(this, badgeDiagMali, running,
+                R.color.status_warn_container, R.color.status_on_warn_container);
+        ContainerAdapter.styleBadge(this, badgeDiagPanvk, running,
+                R.color.status_warn_container, R.color.status_on_warn_container);
     }
 
     private void onIpaPicked(Uri uri) {
@@ -204,8 +268,8 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
                     fabImport.setEnabled(true);
                     refreshLibrary();
                     String msg = record.encrypted
-                            ? "Импортирован " + record.displayName + " (Внимание: FairPlay cryptid=" + record.cryptId + ")"
-                            : "Импортирован контейнер " + record.displayName;
+                            ? "Добавлен " + record.displayName + " (обнаружена DRM-защита)"
+                            : "Контейнер " + record.displayName + " добавлен";
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                 });
             } catch (IOException e) {
@@ -213,9 +277,9 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
                     importProgress.setVisibility(View.GONE);
                     fabImport.setEnabled(true);
                     new MaterialAlertDialogBuilder(this)
-                            .setTitle("Ошибка импорта .ipa")
+                            .setTitle("Не удалось добавить .ipa")
                             .setMessage(e.getMessage())
-                            .setPositiveButton("OK", null)
+                            .setPositiveButton("Понятно", null)
                             .show();
                 });
             }
@@ -226,7 +290,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
         if (uri == null) return;
         boolean minimal = swRuntimeMinimal.isChecked();
         setRuntimeBusy(true);
-        txtRuntimeLog.setText("Запуск установки из локального .ipsw…\n");
+        txtRuntimeLog.setText("Запуск подготовки из локального файла .ipsw…\n");
         ioPool.execute(() -> runtime.installFromLocalIpsw(uri, minimal, new RuntimeManager.Callback() {
             @Override
             public void onProgress(int percent, String stage, String logLine) {
@@ -238,7 +302,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
                 runOnUiThread(() -> {
                     setRuntimeBusy(false);
                     refreshRuntimeStatus();
-                    appendRuntimeLog((ok ? "OK: " : "ERR: ") + message);
+                    appendRuntimeLog((ok ? "Готово: " : "Ошибка: ") + message);
                     Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
                 });
             }
@@ -248,7 +312,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private void startRuntimeDownload() {
         boolean minimal = swRuntimeMinimal.isChecked();
         setRuntimeBusy(true);
-        txtRuntimeLog.setText("Начинаем загрузку iPhone14,7 iOS " + RuntimeManager.IOS_VERSION + "…\n");
+        txtRuntimeLog.setText("Загрузка образа iOS " + RuntimeManager.IOS_VERSION + "…\n");
         ioPool.execute(() -> runtime.downloadAndInstall(minimal, new RuntimeManager.Callback() {
             @Override
             public void onProgress(int percent, String stage, String logLine) {
@@ -260,7 +324,7 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
                 runOnUiThread(() -> {
                     setRuntimeBusy(false);
                     refreshRuntimeStatus();
-                    appendRuntimeLog((ok ? "OK: " : "ERR: ") + message);
+                    appendRuntimeLog((ok ? "Готово: " : "Ошибка: ") + message);
                     Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
                 });
             }
@@ -269,8 +333,8 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
 
     private void confirmClearRuntime() {
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Удалить общую базу iOS?")
-                .setMessage("Импортированные контейнеры .ipa останутся, но для их запуска потребуется повторная установка базы.")
+                .setTitle("Удалить системную базу iOS?")
+                .setMessage("Ваши контейнеры сохранятся, но для запуска потребуется снова установить базу iOS.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить", (d, w) -> ioPool.execute(() -> {
                     runtime.clearRuntime();
@@ -308,15 +372,45 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private void runHardwareDiagnostics() {
         btnRunDiag.setEnabled(false);
         progressDiag.setVisibility(View.VISIBLE);
-        txtDiagVerdict.setText(R.string.diag_status_running);
-        txtDiagLog.setText("Выполняем p0probe + /dev/mali0 + PanVK…");
+        setDiagBadgesRunning();
+        txtDiagLog.setText(getString(R.string.diag_running));
 
         ioPool.execute(() -> {
             HardwareDiagnostics.Report report = HardwareDiagnostics.runAll(this);
             runOnUiThread(() -> {
                 btnRunDiag.setEnabled(true);
                 progressDiag.setVisibility(View.GONE);
-                txtDiagVerdict.setText(report.verdict);
+
+                if (report.p0Ok) {
+                    ContainerAdapter.styleBadge(this, badgeDiagCpu,
+                            getString(R.string.diag_badge_ok),
+                            R.color.status_ok_container, R.color.status_on_ok_container);
+                } else {
+                    ContainerAdapter.styleBadge(this, badgeDiagCpu,
+                            getString(R.string.diag_badge_fail),
+                            R.color.status_error_container, R.color.status_on_error_container);
+                }
+
+                if (report.maliAccessibleInApp) {
+                    ContainerAdapter.styleBadge(this, badgeDiagMali,
+                            getString(R.string.diag_badge_allowed),
+                            R.color.status_ok_container, R.color.status_on_ok_container);
+                } else {
+                    ContainerAdapter.styleBadge(this, badgeDiagMali,
+                            getString(R.string.diag_badge_blocked),
+                            R.color.status_error_container, R.color.status_on_error_container);
+                }
+
+                if (report.panvkPassed) {
+                    ContainerAdapter.styleBadge(this, badgeDiagPanvk,
+                            getString(R.string.diag_badge_ok),
+                            R.color.status_ok_container, R.color.status_on_ok_container);
+                } else {
+                    ContainerAdapter.styleBadge(this, badgeDiagPanvk,
+                            getString(R.string.diag_badge_unavailable),
+                            R.color.status_error_container, R.color.status_on_error_container);
+                }
+
                 lastDiagLog = report.fullLog;
                 txtDiagLog.setText(report.fullLog);
             });
@@ -327,9 +421,9 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     public void onLaunch(ContainerRecord record) {
         if (record.encrypted) {
             new MaterialAlertDialogBuilder(this)
-                    .setTitle("Приложение зашифровано FairPlay")
-                    .setMessage(record.displayName + " имеет cryptid=" + record.cryptId
-                            + ". Зашифрованные .ipa из App Store не могут исполняться без расшифровки. Всё равно попробовать запустить?")
+                    .setTitle("Обнаружена DRM-защита")
+                    .setMessage("Приложение «" + record.displayName
+                            + "» зашифровано FairPlay. Без предварительной расшифровки оно может не запуститься. Попробовать всё равно?")
                     .setNegativeButton("Отмена", null)
                     .setPositiveButton("Запустить", (d, w) -> launchContainerActivity(record))
                     .show();
@@ -341,9 +435,9 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
     private void launchContainerActivity(ContainerRecord record) {
         if (!runtime.isReady()) {
             new MaterialAlertDialogBuilder(this)
-                    .setTitle("Требуется база iOS (Runtime)")
-                    .setMessage("Сначала установите общую iOS-базу во вкладке Runtime (рекомендуется режим -minimal ~5–6 ГБ).")
-                    .setPositiveButton("Перейти в Runtime", (d, w) -> {
+                    .setTitle("Не установлена база iOS")
+                    .setMessage("Перед первым запуском контейнера установите общую системную базу во вкладке «База iOS».")
+                    .setPositiveButton("Открыть вкладку", (d, w) -> {
                         BottomNavigationView nav = findViewById(R.id.bottom_nav);
                         nav.setSelectedItemId(R.id.nav_runtime);
                     })
@@ -374,7 +468,10 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
         MaterialButton btnSave = view.findViewById(R.id.btn_sheet_save);
 
         title.setText(record.displayName);
-        subtitle.setText(record.bundleId + " · " + record.machOSummary);
+        String statusText = record.encrypted
+                ? getString(R.string.badge_encrypted)
+                : (!record.arm64 ? getString(R.string.badge_not_arm64) : getString(R.string.badge_ready));
+        subtitle.setText(record.bundleId + " · v" + record.version + " · " + statusText);
         txtDataPath.setText(record.dataDir(store.containersRoot()).getPath());
 
         if (record.config.launchMode == ContainerConfig.LaunchMode.DIRECT_EXEC) {
@@ -424,8 +521,8 @@ public final class MainActivity extends AppCompatActivity implements ContainerAd
         btnDelete.setOnClickListener(v -> {
             sheet.dismiss();
             new MaterialAlertDialogBuilder(this)
-                    .setTitle("Удалить контейнер " + record.displayName + "?")
-                    .setMessage("Все файлы и изолированные данные этого контейнера будут удалены.")
+                    .setTitle("Удалить «" + record.displayName + "»?")
+                    .setMessage("Все файлы и сохранённые данные этого контейнера будут удалены.")
                     .setNegativeButton("Отмена", null)
                     .setPositiveButton("Удалить", (d, w) -> ioPool.execute(() -> {
                         try {

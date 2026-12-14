@@ -8,7 +8,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="20dp">
+        android:padding="16dp">
 
         <com.google.android.material.bottomsheet.BottomSheetDragHandleView
             android:layout_width="match_parent"
@@ -18,15 +18,20 @@
             android:id="@+id/sheet_title"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:text="@string/sheet_title"
-            android:textAppearance="?attr/textAppearanceTitleLarge" />
+            android:textAppearance="?attr/textAppearanceTitleMedium"
+            android:textColor="?attr/colorOnSurface" />
 
         <TextView
             android:id="@+id/sheet_subtitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:textAppearance="?attr/textAppearanceLabelSmall"
             android:textColor="?attr/colorOnSurfaceVariant" />
 
         <TextView
@@ -34,7 +39,8 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="@string/sheet_launch_mode"
-            android:textAppearance="?attr/textAppearanceLabelLarge" />
+            android:textAppearance="?attr/textAppearanceTitleMedium"
+            android:textColor="?attr/colorOnSurface" />
 
         <RadioGroup
             android:id="@+id/rg_launch_mode"
@@ -46,19 +52,22 @@
                 android:id="@+id/rb_mode_kiosk"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/mode_kiosk" />
+                android:text="@string/mode_kiosk"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
                 android:id="@+id/rb_mode_direct"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/mode_direct" />
+                android:text="@string/mode_direct"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
                 android:id="@+id/rb_mode_full"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/mode_full" />
+                android:text="@string/mode_full"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
         </RadioGroup>
 
         <TextView
@@ -66,7 +75,8 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="@string/sheet_graphics"
-            android:textAppearance="?attr/textAppearanceLabelLarge" />
+            android:textAppearance="?attr/textAppearanceTitleMedium"
+            android:textColor="?attr/colorOnSurface" />
 
         <RadioGroup
             android:id="@+id/rg_graphics"
@@ -78,19 +88,22 @@
                 android:id="@+id/rb_gfx_panvk"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/gfx_panvk" />
+                android:text="@string/gfx_panvk"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
                 android:id="@+id/rb_gfx_cpu"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/gfx_cpu" />
+                android:text="@string/gfx_cpu"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
                 android:id="@+id/rb_gfx_llvmpipe"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/gfx_llvmpipe" />
+                android:text="@string/gfx_llvmpipe"
+                android:textAppearance="?attr/textAppearanceBodyMedium" />
         </RadioGroup>
 
         <com.google.android.material.materialswitch.MaterialSwitch
@@ -99,14 +112,24 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:checked="true"
-            android:text="@string/sheet_small_floor" />
+            android:text="@string/sheet_small_floor"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="2dp"
+            android:text="@string/sheet_small_floor_hint"
+            android:textAppearance="?attr/textAppearanceLabelSmall"
+            android:textColor="?attr/colorOnSurfaceVariant" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
             android:text="@string/sheet_surface_ram"
-            android:textAppearance="?attr/textAppearanceLabelLarge" />
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorOnSurface" />
 
         <com.google.android.material.button.MaterialButtonToggleGroup
             android:id="@+id/toggle_surface_ram"
@@ -122,7 +145,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="512M" />
+                android:text="512 МБ" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_ram_256"
@@ -130,7 +153,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="256M" />
+                android:text="256 МБ" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
 
         <TextView
@@ -138,7 +161,8 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="@string/sheet_refresh"
-            android:textAppearance="?attr/textAppearanceLabelLarge" />
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorOnSurface" />
 
         <com.google.android.material.button.MaterialButtonToggleGroup
             android:id="@+id/toggle_refresh"
@@ -154,7 +178,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="60 Hz" />
+                android:text="60 Гц" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_hz_30"
@@ -162,7 +186,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="30 Hz" />
+                android:text="30 Гц" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
 
         <TextView
@@ -170,7 +194,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:text="@string/sheet_data_dir"
-            android:textAppearance="?attr/textAppearanceLabelMedium"
+            android:textAppearance="?attr/textAppearanceLabelSmall"
             android:textColor="?attr/colorOnSurfaceVariant" />
 
         <TextView
@@ -178,14 +202,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
+            android:ellipsize="middle"
             android:fontFamily="monospace"
-            android:textAppearance="?attr/textAppearanceBodySmall" />
+            android:maxLines="2"
+            android:textAppearance="?attr/textAppearanceLabelSmall"
+            android:textColor="?attr/colorOnSurfaceVariant" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:gravity="end"
+            android:layout_marginTop="16dp"
+            android:gravity="end|center_vertical"
             android:orientation="horizontal">
 
             <com.google.android.material.button.MaterialButton

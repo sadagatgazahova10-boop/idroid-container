@@ -94,12 +94,11 @@ final class RuntimeManager {
 
     String statusSummary() {
         if (!isReady()) {
-            return "Общая база iOS не установлена.\nВыберите локальный .ipsw (" + DEVICE_MODEL + " " + IOS_VERSION
-                    + ") или скачайте напрямую.";
+            return "Общая системная база нужна один раз для запуска всех контейнеров. Выберите локальный файл .ipsw или скачайте образ напрямую.";
         }
-        String mode = isMinimalInstalled() ? "Minimal (~5–6 ГБ)" : "Full";
-        String prof = installedProfile();
-        return "База iOS установлена (" + DEVICE_MODEL + " · " + mode + " · profile=" + prof + ")";
+        String mode = isMinimalInstalled() ? "компактный режим (~5–6 ГБ)" : "полный режим";
+        String prof = "container".equals(installedProfile()) ? "контейнерный профиль" : "полный профиль";
+        return "iOS " + IOS_VERSION + " (" + DEVICE_MODEL + ") · " + mode + " · " + prof + ".";
     }
 
     void cancel() {

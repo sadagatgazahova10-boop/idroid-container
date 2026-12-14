@@ -12,6 +12,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class BinaryPlistParserTest {
@@ -42,7 +43,7 @@ public class BinaryPlistParserTest {
     }
 
     @Test
-    public void parsesCraftedBinaryPlist00() throws Exception {
+    public void parsesCraftedBinaryPlist00WithNestedIconDictionary() throws Exception {
         byte[] bplist = buildSampleBinaryPlist();
         assertTrue(BinaryPlistParser.isBinaryPlist(bplist));
         Map<String, Object> dict = BinaryPlistParser.parseDict(bplist);
@@ -50,77 +51,96 @@ public class BinaryPlistParserTest {
         assertEquals("Мачбокс", BinaryPlistParser.getString(dict, "CFBundleDisplayName"));
         assertEquals(42L, dict.get("BuildNumber"));
         assertEquals(Boolean.TRUE, dict.get("Enabled"));
+
+        Map<String, Object> icons = BinaryPlistParser.getMap(dict, "CFBundleIcons");
+        assertNotNull(icons);
+        Map<String, Object> primary = BinaryPlistParser.getMap(icons, "CFBundlePrimaryIcon");
+        assertNotNull(primary);
+        List<String> iconFiles = BinaryPlistParser.getStringList(primary, "CFBundleIconFiles");
+        assertEquals(1, iconFiles.size());
+        assertEquals("AppIcon60x60", iconFiles.get(0));
     }
 
     /**
-     * Builds a valid minimal bplist00 dictionary with 9 objects:
-     * 0: dict(4 entries) -> keys [1,3,5,7], vals [2,4,6,8]
-     * 1: ASCII "CFBundleIdentifier" (len 18 -> extended length!)
-     * 2: ASCII "dev.machbox.sample" (len 18 -> extended length!)
-     * 3: ASCII "CFBundleDisplayName" (len 19)
-     * 4: UTF-16BE "Мачбокс" (7 chars)
-     * 5: ASCII "BuildNumber" (11 chars)
-     * 6: int 42
-     * 7: ASCII "Enabled" (7 chars)
-     * 8: bool true
+     * Builds a valid bplist00 Info.plist dictionary with 15 objects including nested
+     * CFBundleIcons -> CFBundlePrimaryIcon -> CFBundleIconFiles -> ["AppIcon60x60"].
      */
     private static byte[] buildSampleBinaryPlist() throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write("bplist00".getBytes(StandardCharsets.US_ASCII));
 
-        int[] offsets = new int[9];
+        int[] offsets = new int[16];
 
-        // obj 0: dict with 4 entries (marker 0xD4), 1-byte refs
+        // obj 0: root dict(5 entries): keys [1,3,5,7,9], vals [2,4,6,8,10]
         offsets[0] = out.size();
-        out.write(0xD4);
-        out.write(new byte[]{1, 3, 5, 7, 2, 4, 6, 8});
+        out.write(0xD5);
+        out.write(new byte[]{1, 3, 5, 7, 9, 2, 4, 6, 8, 10});
 
-        // obj 1: ASCII "CFBundleIdentifier"
         offsets[1] = out.size();
         writeAscii(out, "CFBundleIdentifier");
 
-        // obj 2: ASCII "dev.machbox.sample"
         offsets[2] = out.size();
         writeAscii(out, "dev.machbox.sample");
 
-        // obj 3: ASCII "CFBundleDisplayName"
         offsets[3] = out.size();
         writeAscii(out, "CFBundleDisplayName");
 
-        // obj 4: UTF-16BE "Мачбокс" (7 UTF-16 code units -> 0x67)
         offsets[4] = out.size();
         String ru = "Мачбокс";
         out.write(0x60 | ru.length());
         out.write(ru.getBytes(StandardCharsets.UTF_16BE));
 
-        // obj 5: ASCII "BuildNumber"
         offsets[5] = out.size();
         writeAscii(out, "BuildNumber");
 
-        // obj 6: 1-byte int 42 (0x10, 42)
         offsets[6] = out.size();
         out.write(0x10);
         out.write(42);
 
-        // obj 7: ASCII "Enabled"
         offsets[7] = out.size();
         writeAscii(out, "Enabled");
 
-        // obj 8: true (0x09)
         offsets[8] = out.size();
         out.write(0x09);
 
-        // Offset table (1-byte offsets since total < 255)
+        offsets[9] = out.size();
+        writeAscii(out, "CFBundleIcons");
+
+        offsets[10] = out.size();
+        out.write(0xD1);
+        out.write(new byte[]{11, 12});
+
+        offsets[11] = out.size();
+        writeAscii(out, "CFBundlePrimaryIcon");
+
+        offsets[12] = out.size();
+        out.write(0xD1);
+        out.write(new byte[]{13, 14});
+
+        offsets[13] = out.size();
+        writeAscii(out, "CFBundleIconFiles");
+
+        // obj 14: array(1 item) -> ref 15
+        offsets[14] = out.size();
+        out.write(0xA1);
+        out.write(15);
+
+        // obj 15: "AppIcon60x60"
+        offsets[15] = out.size();
+        writeAscii(out, "AppIcon60x60");
+
+        // Offset table (2-byte offsets so any size > 255 works cleanly)
         int offsetTableOffset = out.size();
         for (int off : offsets) {
+            out.write((off >>> 8) & 0xFF);
             out.write(off & 0xFF);
         }
 
         // 32-byte trailer
         out.write(new byte[6]); // unused
-        out.write(1);           // offsetIntSize = 1
+        out.write(2);           // offsetIntSize = 2
         out.write(1);           // objectRefSize = 1
-        out.write(BinaryPlistParser.intToBigEndian(9, 8));                 // numObjects
+        out.write(BinaryPlistParser.intToBigEndian(16, 8));                // numObjects
         out.write(BinaryPlistParser.intToBigEndian(0, 8));                 // topObject
         out.write(BinaryPlistParser.intToBigEndian(offsetTableOffset, 8)); // offsetTableOffset
 
@@ -133,7 +153,7 @@ public class BinaryPlistParserTest {
             out.write(0x50 | b.length);
         } else {
             out.write(0x5F);
-            out.write(0x10); // 1-byte length int
+            out.write(0x10);
             out.write(b.length);
         }
         out.write(b);

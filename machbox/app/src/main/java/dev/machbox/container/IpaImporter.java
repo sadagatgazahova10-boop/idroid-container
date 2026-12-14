@@ -180,18 +180,39 @@ final class IpaImporter {
         prefixes.add("AppIcon");
         prefixes.add("Icon");
 
-        File[] files = appBundle.listFiles();
-        if (files == null) return;
-
         List<File> candidates = new ArrayList<>();
-        for (File f : files) {
-            if (!f.isFile()) continue;
-            String name = f.getName();
-            if (!name.toLowerCase(Locale.US).endsWith(".png")) continue;
-            for (String p : prefixes) {
-                if (name.startsWith(p)) {
-                    candidates.add(f);
-                    break;
+        Set<String> cleanPrefixes = new LinkedHashSet<>();
+        for (String p : prefixes) {
+            if (p == null) continue;
+            String trimmed = p.trim();
+            if (trimmed.isEmpty()) continue;
+            // Support direct relative paths inside the .app bundle (e.g. "Icons/AppIcon.png")
+            File direct = new File(appBundle, trimmed);
+            if (direct.isFile() && direct.getName().toLowerCase(Locale.US).endsWith(".png")) {
+                candidates.add(direct);
+            }
+            String lower = trimmed.toLowerCase(Locale.US);
+            if (lower.endsWith(".png")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 4);
+            }
+            int slash = trimmed.lastIndexOf('/');
+            if (slash >= 0 && slash + 1 < trimmed.length()) {
+                trimmed = trimmed.substring(slash + 1);
+            }
+            if (!trimmed.isEmpty()) cleanPrefixes.add(trimmed);
+        }
+
+        File[] files = appBundle.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                if (!name.toLowerCase(Locale.US).endsWith(".png")) continue;
+                for (String p : cleanPrefixes) {
+                    if (name.startsWith(p) && !candidates.contains(f)) {
+                        candidates.add(f);
+                        break;
+                    }
                 }
             }
         }
