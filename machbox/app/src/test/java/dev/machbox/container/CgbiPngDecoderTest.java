@@ -144,7 +144,7 @@ public class CgbiPngDecoderTest {
             if ("IHDR".equals(type)) {
                 assertFalse("IHDR must be first chunk", sawIhdr || sawIdat || sawIend);
                 sawIhdr = true;
-                ByteBuffer bb = ByteBuffer.wrap(png, pos + 8, len).order(ByteOrder.BIG_ENDIAN);
+                ByteBuffer bb = ByteBuffer.wrap(png, pos + 8, len).slice().order(ByteOrder.BIG_ENDIAN);
                 assertEquals(wantW, bb.getInt(0));
                 assertEquals(wantH, bb.getInt(4));
                 assertEquals(wantColorType, bb.get(9) & 0xFF);
