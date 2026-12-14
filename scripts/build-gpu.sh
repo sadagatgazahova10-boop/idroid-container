@@ -195,6 +195,8 @@ build_driver() {
             exit 1
         fi
         cp "$TURNIP" "$D/libvulkan_freedreno.so"
+    elif [ "${SKIP_TURNIP:-0}" = "1" ]; then
+        rm -f "$D/libvulkan_freedreno.so"
     else
         build_turnip "$D"
     fi
@@ -211,7 +213,7 @@ build_driver() {
         if [ -n "${TURNIP:-}" ]; then
             echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
             cat "$TURNIP_NOTICES"; echo
-        else
+        elif [ "${SKIP_TURNIP:-0}" != "1" ]; then
             echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
             cat "$GPU_SRC/mesa/docs/license.rst"; echo
             turnip_notices

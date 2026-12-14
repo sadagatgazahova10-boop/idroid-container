@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 100% Linux (ubuntu-latest) CI pipeline for Helio G100 / Mali-G57 MC2 Milestone 1.
+# Builds p0probe, ikernel, fwprep (Android + Linux), reims-vgpu + gpu-host (using
+# committed metallibs, no Xcode needed), libadrenotools + Mesa PanVK driver stack,
+# runs Phase 1 host unit tests, optionally cross-compiles basic C Mach-O guest tests
+# (hello, isa), and publishes a standalone ADB-only bundle as the `milestone1-bundle` artifact.
+name: Build Milestone 1 (Helio G100 / Mali-G57)
+
+on:
+  push:
+    branches:
+      - feat/helio-g100-container
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: milestone1-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  PANVK_TAG: v1.6.0
+  PANVK_ZIP: mali-panvk-27.0.0-devel-r10.zip
+  # Use committed .metallib artifacts inside reims-vgpu (Linux default; explicit here for clarity).
+  RVG_COMMITTED_METALLIBS: "1"
+
+jobs:
+  build-milestone1:
+    name: Build Milestone 1 Bundle (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build zip unzip clang lld patch file zlib1g-dev
+
+      - name: Setup Android NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK="$SDK/ndk/$NDK_VERSION"
+          if [ ! -d "$NDK" ]; then
+            SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMGR" ]; then
+              SDKMGR="$(find "$SDK" -maxdepth 4 -type f -name sdkmanager | head -n 1)"
+            fi
+            test -x "$SDKMGR"
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "ndk;$NDK_VERSION"
+          fi
+          test -d "$NDK"
+          NDK_BIN="$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)"
+          test -x "$NDK_BIN/aarch64-linux-android33-clang"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+
+      - name: Setup Go (for fwprep)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Run Phase 1 host unit tests (C++ & Go)
+        run: |
+          mkdir -p build/host-ci
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/plainformtest.cpp -o build/host-ci/plainformtest
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/host/armcapstest.cpp -o build/host-ci/armcapstest
+          ./build/host-ci/plainformtest
+          ./build/host-ci/armcapstest
+          (cd tools/fwprep && ./with-apfs.sh vet ./... && ./with-apfs.sh test ./...)
+
+      - name: Build p0probe and on-device ARM64 unit tests
+        run: |
+          mkdir -p build/milestone1/host-tests
+          "$NDK_BIN/aarch64-linux-android33-clang" -O2 -static \
+            spikes/p0probe.c -o build/milestone1/p0probe
+          "$NDK_BIN/aarch64-linux-android33-clang++" -std=gnu++20 -O2 -static \
+            -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            tests/host/plainformtest.cpp -o build/milestone1/host-tests/plainformtest
+          "$NDK_BIN/aarch64-linux-android33-clang++" -std=gnu++20 -O2 -static \
+            -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            tests/host/armcapstest.cpp -o build/milestone1/host-tests/armcapstest
+          file build/milestone1/p0probe build/milestone1/host-tests/*
+
+      - name: Build ikernel (Android arm64)
+        run: |
+          scripts/build.sh
+          file build/android/ikernel
+
+      - name: Build fwprep (Android arm64 + Linux host)
+        run: |
+          scripts/build-fwprep.sh android
+          scripts/build-fwprep.sh host
+          file build/android/fwprep build/host/fwprep
+
+      - name: Cache GPU Rust sources and Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu-m1-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: gpu-m1-linux-
+
+      - name: Fetch GPU sources (reims-vgpu, metal2vulkan, libadrenotools) and setup Rust
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
+            rm -rf work/src/libadrenotools
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
+          fi
+          (
+            cd work/src/reims-vgpu
+            rustup toolchain install
+            rustup target add aarch64-linux-android
+          )
+
+      - name: Build GPU host library and gpu-host (committed metallibs)
+        run: |
+          RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh lib host
+          file build/gpu/host/bin/gpu-host build/gpu/host/bin/reims-vgpu-compile build/gpu/host/lib/libreims_vgpu.so
+
+      - name: Download Mesa PanVK and build libadrenotools driver stack (skip Turnip)
+        run: |
+          mkdir -p "$RUNNER_TEMP/panvk"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -o "$RUNNER_TEMP/panvk/$PANVK_ZIP" \
+            "https://github.com/JimVulkan/mali-panvk/releases/download/$PANVK_TAG/$PANVK_ZIP"
+          unzip -q -o "$RUNNER_TEMP/panvk/$PANVK_ZIP" -d "$RUNNER_TEMP/panvk/unpacked"
+          test -s "$RUNNER_TEMP/panvk/unpacked/libvulkan_panfrost.so"
+          test -s "$RUNNER_TEMP/panvk/unpacked/NOTICE.txt"
+          SKIP_TURNIP=1 \
+          PANVK="$RUNNER_TEMP/panvk/unpacked/libvulkan_panfrost.so" \
+          PANVK_NOTICES="$RUNNER_TEMP/panvk/unpacked/NOTICE.txt" \
+          scripts/build-gpu.sh driver
+          ls -la build/gpu/driver
+
+      - name: Optional — Cross-compile basic C Mach-O guest tests (hello, isa)
+        continue-on-error: true
+        run: |
+          scripts/milestone1/build-guest-linux.sh
+
+      - name: Stage standalone milestone1-bundle
+        run: |
+          STAGE=dist/milestone1-bundle
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin/host-tests" "$STAGE/gpu/host/bin" "$STAGE/gpu/host/lib" \
+                   "$STAGE/gpu/driver" "$STAGE/scripts/milestone1"
+
+          cp build/milestone1/p0probe "$STAGE/bin/p0probe"
+          cp build/milestone1/host-tests/plainformtest "$STAGE/bin/host-tests/plainformtest"
+          cp build/milestone1/host-tests/armcapstest "$STAGE/bin/host-tests/armcapstest"
+          cp build/android/ikernel "$STAGE/bin/ikernel"
+          cp build/android/fwprep "$STAGE/bin/fwprep-android"
+          cp build/host/fwprep "$STAGE/bin/fwprep-linux"
+
+          if [ -f build/guest/hello ] || [ -f build/guest/isa ]; then
+            mkdir -p "$STAGE/bin/guest"
+            for g in hello isa; do
+              [ -f "build/guest/$g" ] && cp "build/guest/$g" "$STAGE/bin/guest/$g"
+            done
+          fi
+
+          cp build/gpu/host/bin/gpu-host "$STAGE/gpu/host/bin/gpu-host"
+          cp build/gpu/host/bin/reims-vgpu-compile "$STAGE/gpu/host/bin/reims-vgpu-compile"
+          cp build/gpu/host/lib/libreims_vgpu.so "$STAGE/gpu/host/lib/libreims_vgpu.so"
+          cp build/gpu/driver/*.so "$STAGE/gpu/driver/"
+          cp build/gpu/driver/LICENSES.txt "$STAGE/gpu/driver/LICENSES.txt"
+
+          cp scripts/milestone1/01-probe-device.sh "$STAGE/scripts/milestone1/"
+          cp scripts/milestone1/02-probe-panvk.sh "$STAGE/scripts/milestone1/"
+          cp scripts/milestone1/03-run-tests.sh "$STAGE/scripts/milestone1/"
+          chmod 0755 "$STAGE/scripts/milestone1/"*.sh "$STAGE/bin/"* "$STAGE/bin/host-tests/"* \
+                     "$STAGE/gpu/host/bin/"*
+          if [ -d "$STAGE/bin/guest" ]; then chmod 0755 "$STAGE/bin/guest/"*; fi
+
+          cat > "$STAGE/README-MILESTONE1.txt" <<EOF
+          iDroid Container — Milestone 1 Bundle (Helio G100 / Mali-G57 MC2)
+          ==================================================================
+          Built 100% on Ubuntu Linux (commit: ${GITHUB_SHA:-local}).
+          Requirements on your PC: ONLY adb (Android platform-tools) and USB Debugging.
+          No ANDROID_NDK, Go, Rust, or Xcode needed on your machine.
+
+          Quickstart (with phone connected via USB):
+            1. Verify phone connection:
+                 adb devices
+            2. Step 1 — Hardware, seccomp, /dev/mali0 & ARM64 ISA probe:
+                 chmod +x scripts/milestone1/*.sh
+                 ./scripts/milestone1/01-probe-device.sh
+            3. Step 2 — Rootless Mesa PanVK probe on Mali-G57 MC2 (M2V_SMALL_FLOOR=1):
+                 ./scripts/milestone1/02-probe-panvk.sh
+
+          Logs are saved to:
+            milestone1-logs/01-device-probe.log
+            milestone1-logs/02-panvk-probe.log
+
+          Optional Step 3 (requires prepared iOS root on device via bin/fwprep-*):
+            SKIP_GPU=1 ./scripts/milestone1/03-run-tests.sh
+          EOF
+
+          (cd "$STAGE" && find bin gpu scripts -type f | sort | xargs sha256sum > SHA256SUMS)
+          ls -la "$STAGE"
+          cat "$STAGE/SHA256SUMS"
+
+      - name: Upload milestone1-bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: milestone1-bundle
+          path: dist/milestone1-bundle/
+          if-no-files-found: error
+          retention-days: 30

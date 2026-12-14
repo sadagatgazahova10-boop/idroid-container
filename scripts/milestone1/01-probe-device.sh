@@ -1,42 +1,87 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1A: Probe target Android device (Helio G100 / Cortex-A76+A55 / Mali-G57 MC2)
-# over ADB without root: Linux kernel, AT_HWCAP/2, ARMv8.2-8.5 ISA traps, seccomp, /dev/mali0.
+# Standalone: requires ONLY adb when run from milestone1-bundle.zip (uses prebuilt bin/p0probe).
+# Falls back to compiling spikes/p0probe.c with ANDROID_NDK if no prebuilt binary is present.
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="$REPO/build/milestone1"
-mkdir -p "$OUT"
-
-NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
-if [ -z "$NDK" ]; then
-  echo "error: set ANDROID_NDK to your Android NDK path (e.g. export ANDROID_NDK=\$HOME/Android/Sdk/ndk/27.2.12479018)" >&2
-  exit 1
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+if [ -d "$ROOT_DIR/bin" ] && [ ! -d "$ROOT_DIR/.git" ]; then
+  LOG_DIR="$ROOT_DIR/milestone1-logs"
+else
+  LOG_DIR="$ROOT_DIR/build/milestone1"
 fi
+mkdir -p "$LOG_DIR"
 
-HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"
-CC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android33-clang"
-[ -x "$CC" ] || { echo "error: clang not found at $CC" >&2; exit 1; }
-
-echo "[1/3] Building spikes/p0probe.c for Android arm64..."
-"$CC" -O2 -static "$REPO/spikes/p0probe.c" -o "$OUT/p0probe"
+command -v adb >/dev/null 2>&1 || {
+  echo "error: adb not found in PATH. Install Android platform-tools first." >&2
+  exit 1
+}
 
 ADB_ARGS=()
 [ -n "${ANDROID_SERIAL:-}" ] && ADB_ARGS+=(-s "$ANDROID_SERIAL")
 
-echo "[2/3] Pushing p0probe to /data/local/tmp/idroid-m1/..."
+if ! adb "${ADB_ARGS[@]}" get-state >/dev/null 2>&1; then
+  echo "error: no authorized Android device found via adb." >&2
+  echo "Enable USB Debugging on your phone, connect via USB, accept the RSA prompt, and check: adb devices" >&2
+  exit 1
+fi
+
+P0PROBE=""
+if [ -f "$ROOT_DIR/bin/p0probe" ]; then
+  P0PROBE="$ROOT_DIR/bin/p0probe"
+elif [ -f "$ROOT_DIR/build/milestone1/p0probe" ]; then
+  P0PROBE="$ROOT_DIR/build/milestone1/p0probe"
+elif [ -f "$ROOT_DIR/spikes/p0probe.c" ]; then
+  NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
+  if [ -z "$NDK" ]; then
+    echo "error: prebuilt bin/p0probe not found and ANDROID_NDK is not set." >&2
+    echo "Either download milestone1-bundle.zip from GitHub Actions, or export ANDROID_NDK=/path/to/ndk." >&2
+    exit 1
+  fi
+  HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"
+  CC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android33-clang"
+  [ -x "$CC" ] || { echo "error: clang not found at $CC" >&2; exit 1; }
+  echo "[1/3] Building spikes/p0probe.c for Android arm64..."
+  "$CC" -O2 -static "$ROOT_DIR/spikes/p0probe.c" -o "$LOG_DIR/p0probe"
+  P0PROBE="$LOG_DIR/p0probe"
+else
+  echo "error: p0probe binary not found under $ROOT_DIR/bin/p0probe" >&2
+  exit 1
+fi
+
+echo "[1/3] Using p0probe: $P0PROBE"
+echo "[2/3] Pushing probe binaries to /data/local/tmp/idroid-m1/..."
 adb "${ADB_ARGS[@]}" shell "mkdir -p /data/local/tmp/idroid-m1"
-adb "${ADB_ARGS[@]}" push -q "$OUT/p0probe" /data/local/tmp/idroid-m1/p0probe
+adb "${ADB_ARGS[@]}" push "$P0PROBE" /data/local/tmp/idroid-m1/p0probe >/dev/null
 adb "${ADB_ARGS[@]}" shell "chmod 0755 /data/local/tmp/idroid-m1/p0probe"
 
-echo "[3/3] Running hardware & seccomp probe..."
+UNIT_BINS=()
+for t in plainformtest armcapstest; do
+  if [ -f "$ROOT_DIR/bin/host-tests/$t" ]; then
+    adb "${ADB_ARGS[@]}" push "$ROOT_DIR/bin/host-tests/$t" "/data/local/tmp/idroid-m1/$t" >/dev/null
+    adb "${ADB_ARGS[@]}" shell "chmod 0755 /data/local/tmp/idroid-m1/$t"
+    UNIT_BINS+=("$t")
+  fi
+done
+
+echo "[3/3] Running hardware, seccomp & ISA unit probes on device..."
 {
   echo "=== Device Identity ==="
   adb "${ADB_ARGS[@]}" shell 'printf "model=%s android=%s sdk=%s abi=%s\n" "$(getprop ro.product.model)" "$(getprop ro.build.version.release)" "$(getprop ro.build.version.sdk)" "$(getprop ro.product.cpu.abi)"'
   adb "${ADB_ARGS[@]}" shell 'printf "hardware=%s platform=%s egl=%s vulkan=%s\n" "$(getprop ro.hardware)" "$(getprop ro.board.platform)" "$(getprop ro.hardware.egl)" "$(getprop ro.hardware.vulkan)"'
+  echo "=== /dev/mali0 permissions ==="
+  adb "${ADB_ARGS[@]}" shell 'ls -lZ /dev/mali0 2>&1 || ls -l /dev/mali0 2>&1 || true'
   echo "=== p0probe ==="
   adb "${ADB_ARGS[@]}" shell "/data/local/tmp/idroid-m1/p0probe"
-} | tee "$OUT/01-device-probe.log"
+  if [ "${#UNIT_BINS[@]}" -gt 0 ]; then
+    echo "=== On-device ARM64 unit tests ==="
+    for t in "${UNIT_BINS[@]}"; do
+      printf "%s: " "$t"
+      adb "${ADB_ARGS[@]}" shell "/data/local/tmp/idroid-m1/$t"
+    done
+  fi
+} | tee "$LOG_DIR/01-device-probe.log"
 
 echo ""
-echo "Saved log to $OUT/01-device-probe.log"
+echo "Saved log to $LOG_DIR/01-device-probe.log"

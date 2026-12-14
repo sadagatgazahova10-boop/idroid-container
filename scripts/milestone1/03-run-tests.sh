@@ -1,59 +1,101 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Milestone 1C: Direct-Exec guest verification via ikernel (0 daemons, no launchd/SpringBoard).
-# Runs: isa, foundation, metaldev, metaltri on the connected Android device.
+# Standalone: requires ONLY adb when run from milestone1-bundle.zip.
 #
 # Prerequisites on device:
-#   - Minimal or full prepared iOS root at $ROOT (default /data/local/tmp/idroid/root)
+#   - Minimal or full prepared iOS root at $IDROID_ROOT (default /data/local/tmp/idroid/root)
 #     prepared with: fwprep cache -ldar -nopauth -nolse2 -nolrcpc2 <cache_dir>
-#   - Built host artifacts: build/android/ikernel, build/guest/{isa,foundation,metaldev,metaltri}
-#   - Optional GPU test (set SKIP_GPU=1 to run CPU/ISA tests only):
-#     build/gpu/{host,driver,bundle} (run 02-probe-panvk.sh first)
+#   - Set SKIP_GPU=1 to run CPU/ISA tests only.
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="$REPO/build/milestone1"
-GPU_OUT="$REPO/build/gpu"
-mkdir -p "$OUT"
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+if [ -d "$ROOT_DIR/bin" ] && [ ! -d "$ROOT_DIR/.git" ]; then
+  BIN_DIR="$ROOT_DIR/bin"
+  GUEST_DIR="$ROOT_DIR/bin/guest"
+  GPU_OUT="$ROOT_DIR/gpu"
+  LOG_DIR="$ROOT_DIR/milestone1-logs"
+else
+  BIN_DIR="$ROOT_DIR/build/android"
+  GUEST_DIR="$ROOT_DIR/build/guest"
+  GPU_OUT="$ROOT_DIR/build/gpu"
+  LOG_DIR="$ROOT_DIR/build/milestone1"
+fi
+mkdir -p "$LOG_DIR"
+
+command -v adb >/dev/null 2>&1 || {
+  echo "error: adb not found in PATH." >&2
+  exit 1
+}
+
+ADB_ARGS=()
+[ -n "${ANDROID_SERIAL:-}" ] && ADB_ARGS+=(-s "$ANDROID_SERIAL")
+
+if ! adb "${ADB_ARGS[@]}" get-state >/dev/null 2>&1; then
+  echo "error: no authorized Android device found via adb." >&2
+  exit 1
+fi
 
 ROOT="${IDROID_ROOT:-/data/local/tmp/idroid/root}"
 T="/data/local/tmp/idroid-m1"
 SKIP_GPU="${SKIP_GPU:-0}"
 
-[ -f "$REPO/build/android/ikernel" ] || { echo "error: build/android/ikernel missing (run scripts/build.sh)" >&2; exit 1; }
-for bin in isa foundation; do
-  [ -f "$REPO/build/guest/$bin" ] || { echo "error: build/guest/$bin missing (run scripts/build-guest.sh on macOS)" >&2; exit 1; }
-done
+IKERNEL="$BIN_DIR/ikernel"
+[ -f "$IKERNEL" ] || { echo "error: ikernel missing at $IKERNEL" >&2; exit 1; }
 
-ADB_ARGS=()
-[ -n "${ANDROID_SERIAL:-}" ] && ADB_ARGS+=(-s "$ANDROID_SERIAL")
+if ! adb "${ADB_ARGS[@]}" shell "[ -d '$ROOT/usr/lib' ]" >/dev/null 2>&1; then
+  echo "error: prepared iOS root not found at $ROOT on device." >&2
+  echo "Prepare it first with fwprep (bin/fwprep-android or bin/fwprep-linux) and set IDROID_ROOT if elsewhere." >&2
+  exit 1
+fi
 
-echo "[1/4] Pushing patched ikernel and guest tests..."
+echo "[1/4] Pushing patched ikernel and available guest tests..."
 adb "${ADB_ARGS[@]}" shell "mkdir -p $T/scratch $ROOT/usr/local/bin"
-adb "${ADB_ARGS[@]}" push -q "$REPO/build/android/ikernel" "$T/ikernel"
+adb "${ADB_ARGS[@]}" push "$IKERNEL" "$T/ikernel" >/dev/null
 adb "${ADB_ARGS[@]}" shell "chmod 0755 $T/ikernel"
-for bin in isa hello foundation metaldev metaltri; do
-  if [ -f "$REPO/build/guest/$bin" ]; then
-    adb "${ADB_ARGS[@]}" push -q "$REPO/build/guest/$bin" "$ROOT/usr/local/bin/$bin"
+
+FOUND_GUEST=0
+for bin in hello isa foundation metaldev metaltri; do
+  if [ -f "$GUEST_DIR/$bin" ]; then
+    adb "${ADB_ARGS[@]}" push "$GUEST_DIR/$bin" "$ROOT/usr/local/bin/$bin" >/dev/null
     adb "${ADB_ARGS[@]}" shell "chmod 0755 $ROOT/usr/local/bin/$bin"
+    FOUND_GUEST=1
   fi
 done
+if [ "$FOUND_GUEST" -eq 0 ]; then
+  echo "error: no guest test binaries found in $GUEST_DIR" >&2
+  exit 1
+fi
 
 run_direct() {
   local name="$1"
   echo "=== Direct-Exec: $name (0 daemons) ==="
   adb "${ADB_ARGS[@]}" shell "rm -rf $T/scratch/* && $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 /usr/local/bin/$name" \
-    | tee "$OUT/03-$name.log"
+    | tee "$LOG_DIR/03-$name.log"
 }
 
-echo "[2/4] Running CPU / ARMv8.2-A ISA test (isa)..."
-run_direct isa
+echo "[2/4] Running CPU / ARMv8.2-A ISA guest tests..."
+for bin in hello isa; do
+  if [ -f "$GUEST_DIR/$bin" ]; then
+    run_direct "$bin"
+  fi
+done
 
-echo "[3/4] Running Objective-C / Foundation / dyld_shared_cache test (foundation)..."
-run_direct foundation
+echo "[3/4] Running Objective-C / Foundation test (if present)..."
+if [ -f "$GUEST_DIR/foundation" ]; then
+  run_direct foundation
+else
+  echo "  (skipped: foundation not in $GUEST_DIR — requires iOS SDK / macOS to compile ObjC)"
+fi
 
 if [ "$SKIP_GPU" = "1" ]; then
   echo "[4/4] SKIP_GPU=1 set — skipping metaldev / metaltri."
+  exit 0
+fi
+
+if [ ! -f "$GUEST_DIR/metaldev" ] && [ ! -f "$GUEST_DIR/metaltri" ]; then
+  echo "[4/4] Skipping Metal guest tests (metaldev/metaltri not in $GUEST_DIR — requires iOS SDK / macOS)."
+  echo "CPU/ISA Direct-Exec tests PASSED! Logs saved under $LOG_DIR/"
   exit 0
 fi
 
@@ -92,18 +134,19 @@ adb "${ADB_ARGS[@]}" shell "
     kill \$H 2>/dev/null || true
     exit 1
   fi
-  echo '--- metaldev ---'
-  rm -rf $T/scratch/*
-  $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 --gpu @idroid-m1-gpu /usr/local/bin/metaldev
-  echo '--- metaltri ---'
-  rm -rf $T/scratch/*
-  $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 --gpu @idroid-m1-gpu /usr/local/bin/metaltri
-  RC=\$?
+  RC=0
+  for bin in metaldev metaltri; do
+    if [ -x $ROOT/usr/local/bin/\$bin ]; then
+      echo \"--- \$bin ---\"
+      rm -rf $T/scratch/*
+      $T/ikernel --root $ROOT --scratch $T/scratch --panel-port 0 --gpu @idroid-m1-gpu /usr/local/bin/\$bin || RC=\$?
+    fi
+  done
   kill \$H 2>/dev/null || true
   wait \$H 2>/dev/null || true
   exit \$RC
-" | tee "$OUT/03-metal.log"
+" | tee "$LOG_DIR/03-metal.log"
 
-adb "${ADB_ARGS[@]}" shell "cat $T/gpu/m1-host.log" > "$OUT/03-gpu-host.log" 2>/dev/null || true
+adb "${ADB_ARGS[@]}" shell "cat $T/gpu/m1-host.log" > "$LOG_DIR/03-gpu-host.log" 2>/dev/null || true
 echo ""
-echo "Milestone 1 PASSED! Logs saved under $OUT/"
+echo "Milestone 1 PASSED! Logs saved under $LOG_DIR/"
