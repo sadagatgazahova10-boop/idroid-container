@@ -1,21 +1,65 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-// Plain instructions in place of the Armv8.3 ones a processor lacks, and where in a Mach-O image
-// instructions lie. Nothing of the guest's process here, so that tests/host/plainformtest.cpp runs
-// the same code.
+// Plain instructions in place of the Armv8.3/v8.4/v8.5 ones a processor lacks, and where in a
+// Mach-O image instructions lie. Nothing of the guest's process here, so that
+// tests/host/plainformtest.cpp runs the same code.
 #pragma once
+
 #include <cstdint>
 #include <cstring>
 
 namespace idroid::plain_forms {
 
 struct Lacks {
-  bool address_pac, rcpc, cntpct;
+  bool address_pac = false;
+  bool rcpc = false;
+  bool cntpct = false;
+  bool lrcpc2 = false;
+  bool sb = false;
+  bool dit = false;
 };
 
+// Decoded ARMv8.4 FEAT_LRCPC2 unscaled load-acquire / store-release instruction
+// (LDAPUR{B,H,SB,SH,SW} / STLUR{B,H}).
+struct Lrcpc2Op {
+  bool valid = false;
+  bool is_store = false;
+  bool sign_extend = false;
+  bool extend_64 = false;  // true for Xt destination (64-bit sign-extend), false for Wt (32-bit)
+  unsigned bytes = 0;      // 1, 2, 4, or 8
+  unsigned rn = 0;         // base register (31 = SP)
+  unsigned rt = 0;         // target/source register (31 = XZR/WZR)
+  int imm9 = 0;            // signed byte offset in [-256, 255]
+};
+
+inline Lrcpc2Op decode_lrcpc2(uint32_t w) {
+  Lrcpc2Op op;
+  if ((w & 0x3f200c00u) != 0x19000000u) return op;
+  const unsigned size = (w >> 30) & 3u;
+  const unsigned opc = (w >> 22) & 3u;
+  // ARM ARM C6.2.104-C6.2.107 / C6.2.288:
+  //   opc=00: STLUR{B,H} (all sizes 0..3)
+  //   opc=01: LDAPUR{B,H} (all sizes 0..3, zero-extending)
+  //   opc=10: LDAPURSB Xt (size=0), LDAPURSH Xt (size=1), LDAPURSW Xt (size=2); size=3 unallocated
+  //   opc=11: LDAPURSB Wt (size=0), LDAPURSH Wt (size=1); size=2,3 unallocated
+  if (opc == 2 && size == 3) return op;
+  if (opc == 3 && size >= 2) return op;
+  int imm9 = static_cast<int>((w >> 12) & 0x1ffu);
+  if (imm9 & 0x100) imm9 -= 0x200;
+  op.valid = true;
+  op.is_store = (opc == 0);
+  op.sign_extend = (opc >= 2);
+  op.extend_64 = (opc == 2);
+  op.bytes = 1u << size;
+  op.rn = (w >> 5) & 31u;
+  op.rt = w & 31u;
+  op.imm9 = imm9;
+  return op;
+}
+
 // The plain form of w, which does what ikernel does for it in software where the address keys are
-// off (isa_compat.cpp), or 0 where it has none or is no such instruction: as plainPauth, plainLdapr
-// and Options.NoPauth in tools/fwprep/cache.go have it for the shared cache.
+// off (isa_compat.cpp), or 0 where it has none or is no such instruction: as plainPauth,
+// plainLdapr, plainLrcpc2 and Options.NoPauth in tools/fwprep/cache.go have it for the shared
+// cache.
 inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   if (lacks.address_pac) {
     if (w == 0xd65f0bffu || w == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA, RETAB: RET
@@ -37,7 +81,24 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
     }
   }
   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
-  if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0
+  if (lacks.lrcpc2 && (w & 0x3f3ffc00u) == 0x19000000u) {
+    // imm9 == 0 only; non-zero offsets and sign-extending loads stay for SIGILL emulation.
+    const unsigned opc = (w >> 22) & 3u;
+    if (opc == 0) return 0x089ffc00u | (w & 0xc00003ffu);  // STLUR{B,H} [Xn, #0]: STLR{B,H}
+    if (opc == 1) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPUR{B,H} [Xn, #0]: LDAR{B,H}
+  }
+  if (lacks.sb && w == 0xd50330ffu) return 0xd503201fu;  // SB: NOP
+  if (lacks.dit) {
+    if ((w & 0xfffff0ffu) == 0xd503405fu || (w & 0xffffffe0u) == 0xd51b42a0u)
+      return 0xd503201fu;  // MSR DIT, #imm / MSR DIT, Xt: NOP
+    if ((w & 0xffffffe0u) == 0xd53b42a0u)
+      return 0xaa1f03e0u | (w & 31u);  // MRS Xt, DIT: MOV Xt, XZR
+  }
+  if (lacks.cntpct) {
+    const uint32_t op = w & 0xffffffe0u;
+    if (op == 0xd53be020u || op == 0xd53be0a0u || op == 0xd53be0c0u)
+      return 0xd53be040u | (w & 31u);  // CNTPCT_EL0 / CNTPCTSS_EL0 / CNTVCTSS_EL0: CNTVCT_EL0
+  }
   return 0;
 }
 
@@ -45,7 +106,8 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
-         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
+         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0x3ffffc00u) == 0x089ffc00u ||
+         (w & 0xffffffe0u) == 0xaa1f03e0u || (w & 0xffffffe0u) == 0xd53be040u;
 }
 
 // Protected by the caller's lock. Keep only complete instruction words.

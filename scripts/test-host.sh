@@ -194,6 +194,7 @@ adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/framehinttest
 adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/plainformtest
+adb shell /data/local/tmp/idroid/armcapstest
 adb shell /data/local/tmp/idroid/regiontest
 adb shell /data/local/tmp/idroid/commpagetest
 adb shell /data/local/tmp/idroid/aiotest

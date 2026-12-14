@@ -24,7 +24,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_lrcpc2, g_sha3, g_sb, g_dit;
 std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
 
@@ -136,7 +136,7 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_lrcpc2, g_sb, g_dit};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
@@ -169,7 +169,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.lrcpc2 && !l.sb && !l.dit) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -259,6 +259,62 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_LRCPC2 (LDAPUR{B,H,SB,SH,SW} / STLUR{B,H}): ARMv8.4 unscaled load-acquire / store-release.
+// Absent on ARMv8.2-A cores (Cortex-A76/A55). Zero-offset plain forms are rewritten to LDAR/STLR by
+// fwprep (-nolrcpc2) and plain_forms; non-zero offsets, sign-extending loads and unaligned accesses
+// are emulated here.
+bool ldapur_stlur(mcontext_t& m, uint32_t insn) {
+  const auto op = plain_forms::decode_lrcpc2(insn);
+  if (!op.valid) return false;
+  const uint64_t base = op.rn == 31 ? m.sp : m.regs[op.rn];
+  const uint64_t addr = base + static_cast<uint64_t>(static_cast<int64_t>(op.imm9));
+  if (!vm::range_in_guest(addr, op.bytes)) return false;
+  const bool aligned = (addr & (op.bytes - 1)) == 0;
+  if (op.is_store) {
+    uint64_t val = op.rt == 31 ? 0 : m.regs[op.rt];
+    iovec local{&val, op.bytes};
+    iovec remote{reinterpret_cast<void*>(addr), op.bytes};
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    const int saved_errno = errno;
+    const auto w = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
+    errno = saved_errno;
+    if (w != static_cast<ssize_t>(op.bytes)) return false;
+    m.pc += 4;
+    return true;
+  }
+  uint64_t raw = 0;
+  iovec local{&raw, op.bytes};
+  iovec remote{reinterpret_cast<void*>(addr), op.bytes};
+  const int saved_errno = errno;
+  const auto r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  errno = saved_errno;
+  if (r != static_cast<ssize_t>(op.bytes)) return false;
+  if (aligned) {
+    switch (op.bytes) {
+      case 1: raw = __atomic_load_n(reinterpret_cast<uint8_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 2: raw = __atomic_load_n(reinterpret_cast<uint16_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 4: raw = __atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_ACQUIRE); break;
+      default: raw = __atomic_load_n(reinterpret_cast<uint64_t*>(addr), __ATOMIC_ACQUIRE); break;
+    }
+  } else {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  }
+  if (op.rt != 31) {
+    uint64_t out = raw;
+    if (op.sign_extend) {
+      int64_t s = 0;
+      if (op.bytes == 1) s = static_cast<int8_t>(raw);
+      else if (op.bytes == 2) s = static_cast<int16_t>(raw);
+      else s = static_cast<int32_t>(raw);
+      out = op.extend_64 ? static_cast<uint64_t>(s)
+                         : static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(s)));
+    }
+    m.regs[op.rt] = out;
+  }
+  m.pc += 4;
+  return true;
+}
+
 // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
 // Installer Progress and SecurityAgent) emit these without a runtime capability check,
 // trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
@@ -304,14 +360,18 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
+  g_lrcpc2 = !(hwcap & HWCAP_ILRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_sb = !(hwcap & HWCAP_SB);
+  g_dit = !(hwcap & HWCAP_DIT);
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_lrcpc2 || g_sha3 || g_sb || g_dit)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+         g_rcpc ? " RCpc" : "", g_lrcpc2 ? " LRCPC2" : "", g_sha3 ? " SHA3" : "",
+         g_sb ? " SB" : "", g_dit ? " DIT" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -359,13 +419,17 @@ bool emulate(ucontext_t* uc) {
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
-  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
+  if (op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
+      op == 0xd53be0a0u ||  // mrs xN, CNTPCTSS_EL0 (ARMv8.6 ECV)
+      op == 0xd53be0c0u) {  // mrs xN, CNTVCTSS_EL0 (ARMv8.6 ECV)
     g_cntpct.store(true, std::memory_order_relaxed);
     if (rewrite_page(m.pc)) return true;
   }
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
-      op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
+      op == 0xd53be040u ||  // mrs xN, CNTVCT_EL0
+      op == 0xd53be0a0u ||  // mrs xN, CNTPCTSS_EL0
+      op == 0xd53be0c0u) {  // mrs xN, CNTVCTSS_EL0
     const unsigned rt = insn & 31;
     if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
     m.pc += 4;
@@ -375,8 +439,24 @@ bool emulate(ucontext_t* uc) {
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
     return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_lrcpc2 && !g_sha3 && !g_sb && !g_dit)
+    return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  // SB (Speculation Barrier) and MSR/MRS DIT (Data Independent Timing) on ARMv8.2-A cores.
+  if (g_sb && insn == 0xd50330ffu) {
+    m.pc += 4;
+    return true;
+  }
+  if (g_dit && ((insn & 0xfffff0ffu) == 0xd503405fu || op == 0xd51b42a0u)) {
+    m.pc += 4;
+    return true;
+  }
+  if (g_dit && op == 0xd53b42a0u) {
+    const unsigned rt = insn & 31;
+    if (rt != 31) m.regs[rt] = 0;
+    m.pc += 4;
+    return true;
+  }
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
@@ -385,6 +465,8 @@ bool emulate(ucontext_t* uc) {
     return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
+  if (g_lrcpc2 && (insn & 0x3f200c00u) == 0x19000000u)
+    return ldapur_stlur(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }

@@ -4,6 +4,9 @@
 // Build: $NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang -O2 -static p0probe.c
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/auxv.h>
+#include <sys/utsname.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/seccomp.h>
@@ -44,6 +47,16 @@ static void probe_isa(void) {
   PROBE("LSE cas", ".arch_extension lse\n cas %0, %1, [%2]" : "+r"(w) : "r"(w), "r"(p) : "memory");
   PROBE("LSE ldadd", ".arch_extension lse\n ldadd %1, %0, [%2]" : "=r"(w) : "r"(w), "r"(p) : "memory");
   PROBE("RCpc ldapr", ".arch_extension rcpc\n ldapr %0, [%1]" : "=r"(w) : "r"(p) : "memory");
+  {
+    register uint64_t *r0 asm("x0") = p;
+    register uint64_t r1 asm("x1") = w;
+    PROBE("RCpc2 ldapur", ".inst 0xd9400001" : "=r"(r1) : "r"(r0) : "memory");
+    PROBE("RCpc2 stlur", ".inst 0xd9000001" : : "r"(r0), "r"(r1) : "memory");
+  }
+  PROBE("SHA3 eor3", ".inst 0xce010800" ::: "v0", "v1", "v2");
+  PROBE("SB barrier", ".inst 0xd50330ff" ::: "memory");
+  PROBE("DIT read", ".inst 0xd53b42a9" ::: "x9");
+  PROBE("cntpct_el0 read", "mrs %0, cntpct_el0" : "=r"(w));
   PROBE("pacia (non-hint)", ".arch armv8.3-a\n pacia %0, %1" : "+r"(w) : "r"(v));
   PROBE("autia (non-hint)", ".arch armv8.3-a\n autia %0, %1" : "+r"(w) : "r"(v));
   PROBE("xpaci", ".arch armv8.3-a\n xpaci %0" : "+r"(w));
@@ -142,7 +155,28 @@ static void probe_memory(void) {
   printf("  memfd across fork + shared futex: %s\n", a[1] == 0xC0FFEE ? "ok" : "FAILED");
 }
 
+static void probe_host_hw(void) {
+  struct utsname u;
+  if (uname(&u) == 0) printf("host: %s %s (%s)\n", u.sysname, u.release, u.machine);
+  unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
+  printf("auxv: AT_HWCAP=0x%lx AT_HWCAP2=0x%lx\n", hw, hw2);
+  printf("  flags: LSE=%d LRCPC=%d LRCPC2=%d LSE2=%d PACA=%d PACG=%d JSCVT=%d SHA3=%d FP16=%d DotProd=%d SB=%d DIT=%d FRINT=%d\n",
+         !!(hw & (1ul << 8)), !!(hw & (1ul << 15)), !!(hw & (1ul << 26)),
+         !!(hw & (1ul << 25)), !!(hw & (1ul << 30)), !!(hw & (1ul << 31)),
+         !!(hw & (1ul << 13)), !!(hw & (1ul << 17)), !!(hw & (1ul << 9)),
+         !!(hw & (1ul << 20)), !!(hw & (1ul << 29)), !!(hw & (1ul << 24)),
+         !!(hw2 & (1ul << 8)));
+  int mali = open("/dev/mali0", O_RDWR);
+  if (mali >= 0) {
+    printf("gpu: /dev/mali0 O_RDWR ok (PanVK candidate)\n");
+    close(mali);
+  } else {
+    printf("gpu: /dev/mali0 open failed: %s\n", strerror(errno));
+  }
+}
+
 int main(void) {
+  probe_host_hw();
   probe_isa();
   printf("memory:\n");
   probe_memory();

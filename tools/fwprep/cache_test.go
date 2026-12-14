@@ -55,25 +55,27 @@ func TestHostOptions(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name    string
-		goos    string
-		goarch  string
-		hwcap   func(uint64) bool
-		ldar    bool
-		noPauth bool
-		noLse2  bool
+		name     string
+		goos     string
+		goarch   string
+		hwcap    func(uint64) bool
+		ldar     bool
+		noPauth  bool
+		noLse2   bool
+		noLrcpc2 bool
 	}{
-		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
-		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
-		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
-		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
-		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
-		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
-		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
-		{"not arm64", "android", "386", hw(), false, false, false},
+		{"Android without RCpc, PAuth, LSE2 or LRCPC2", "android", "arm64", hw(), true, true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT, hwcapILRCPC), false, false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT, hwcapILRCPC), true, false, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT, hwcapILRCPC), false, true, false, false},
+		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapILRCPC), false, false, true, false},
+		{"Android without LRCPC2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false, true},
+		{"Linux without RCpc, PAuth, LSE2 or LRCPC2", "linux", "arm64", hw(), true, true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false, false},
 	} {
 		got := hostOptions(c.goos, c.goarch, c.hwcap)
-		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2, NoLrcpc2: c.noLrcpc2}); got != want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
 		}
 	}
@@ -298,6 +300,44 @@ func TestRewriteCodeLdar(t *testing.T) {
 		rewriteCode(b, m, o)
 		want := uint32(0xF8BFC020)
 		if o.Ldar {
+			want = 0xC8DFFC20
+		}
+		if got := words(b, m.foff+0x1004)[0]; got != want {
+			t.Errorf("%+v: %#08x, want %#08x", o, got, want)
+		}
+	}
+}
+
+func TestPlainLrcpc2(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		in, want uint32
+	}{
+		{"stlurb w0, [x1, #0]", 0x19000020, 0x089FFC20},
+		{"stlurh w2, [x3, #0]", 0x59000062, 0x489FFC62},
+		{"stlur w4, [x5, #0]", 0x990000A4, 0x889FFCA4},
+		{"stlur x6, [x7, #0]", 0xD90000E6, 0xC89FFCE6},
+		{"ldapurb w0, [x1, #0]", 0x19400020, 0x08DFFC20},
+		{"ldapurh w2, [x3, #0]", 0x59400062, 0x48DFFC62},
+		{"ldapur w4, [x5, #0]", 0x994000A4, 0x88DFFCA4},
+		{"ldapur x6, [x7, #0]", 0xD94000E6, 0xC8DFFCE6},
+		{"ldapur x0, [x1, #8]: non-zero imm9 left", 0xD9408020, 0},
+		{"ldapursb x0, [x1, #0]: sign-ext left", 0x19800020, 0},
+		{"stlr x0, [x1]: left", 0xC89FFC20, 0},
+	} {
+		if got := plainLrcpc2(c.in); got != c.want {
+			t.Errorf("%s: %#08x -> %#08x, want %#08x", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestRewriteCodeNoLrcpc2(t *testing.T) {
+	for _, o := range []Options{{}, {NoLrcpc2: true}} {
+		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xD9400020) // ldapur x0, [x1, #0]
+		rewriteCode(b, m, o)
+		want := uint32(0xD9400020)
+		if o.NoLrcpc2 {
 			want = 0xC8DFFC20
 		}
 		if got := words(b, m.foff+0x1004)[0]; got != want {

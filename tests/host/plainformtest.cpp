@@ -65,9 +65,59 @@ constexpr Case kCntpct[] = {
     {"mrs x0, cntpct_el0 -> cntvct_el0", 0xd53be020u, 0xd53be040u},
     {"mrs x30, cntpct_el0 -> cntvct_el0", 0xd53be03eu, 0xd53be05eu},
     {"mrs xzr, cntpct_el0 -> cntvct_el0", 0xd53be03fu, 0xd53be05fu},
+    {"mrs x2, cntpctss_el0 -> cntvct_el0", 0xd53be0a2u, 0xd53be042u},
+    {"mrs x3, cntvctss_el0 -> cntvct_el0", 0xd53be0c3u, 0xd53be043u},
     {"mrs x0, cntvct_el0: left", 0xd53be040u, 0},
     {"mrs x0, cntfrq_el0: left", 0xd53be000u, 0},
 };
+
+constexpr Case kLrcpc2[] = {
+    {"stlurb w0, [x1, #0] -> stlrb", 0x19000020u, 0x089ffc20u},
+    {"stlurh w2, [x3, #0] -> stlrh", 0x59000062u, 0x489ffc62u},
+    {"stlur w4, [x5, #0] -> stlr", 0x990000a4u, 0x889ffca4u},
+    {"stlur x6, [x7, #0] -> stlr", 0xd90000e6u, 0xc89ffce6u},
+    {"ldapurb w0, [x1, #0] -> ldarb", 0x19400020u, 0x08dffc20u},
+    {"ldapurh w2, [x3, #0] -> ldarh", 0x59400062u, 0x48dffc62u},
+    {"ldapur w4, [x5, #0] -> ldar", 0x994000a4u, 0x88dffca4u},
+    {"ldapur x6, [x7, #0] -> ldar", 0xd94000e6u, 0xc8dffce6u},
+    {"ldapur x0, [x1, #8]: non-zero imm9 left", 0xd9408020u, 0},
+    {"stlur x0, [x1, #-8]: non-zero imm9 left", 0xd91f8020u, 0},
+    {"ldapursb x0, [x1, #0]: sign-ext left", 0x19800020u, 0},
+    {"ldapursw x0, [x1, #0]: sign-ext left", 0x99800020u, 0},
+    {"stlr x0, [x1]: left", 0xc89ffc20u, 0},
+};
+
+constexpr Case kSb[] = {
+    {"sb -> nop", 0xd50330ffu, 0xd503201fu},
+    {"dsb sy: left", 0xd5033f9fu, 0},
+};
+
+constexpr Case kDit[] = {
+    {"msr dit, #1 -> nop", 0xd503415fu, 0xd503201fu},
+    {"msr dit, x2 -> nop", 0xd51b42a2u, 0xd503201fu},
+    {"mrs x2, dit -> mov x2, xzr", 0xd53b42a2u, 0xaa1f03e2u},
+    {"mrs xzr, dit -> mov xzr, xzr", 0xd53b42bfu, 0xaa1f03ffu},
+};
+
+void test_decode_lrcpc2() {
+  printf("decode_lrcpc2:\n");
+  auto a = decode_lrcpc2(0xd91f8020u);  // stlur x0, [x1, #-8]
+  check(a.valid && a.is_store && !a.sign_extend && a.bytes == 8 && a.rn == 1 && a.rt == 0 && a.imm9 == -8,
+        "stlur x0, [x1, #-8]");
+  auto b = decode_lrcpc2(0x199ff002u);  // ldapursb x2, [x0, #-1]
+  check(b.valid && !b.is_store && b.sign_extend && b.extend_64 && b.bytes == 1 && b.rn == 0 && b.rt == 2 && b.imm9 == -1,
+        "ldapursb x2, [x0, #-1] (64-bit sign-extend)");
+  auto c = decode_lrcpc2(0x19dff002u);  // ldapursb w2, [x0, #-1]
+  check(c.valid && !c.is_store && c.sign_extend && !c.extend_64 && c.bytes == 1 && c.rn == 0 && c.rt == 2 && c.imm9 == -1,
+        "ldapursb w2, [x0, #-1] (32-bit sign-extend)");
+  auto d = decode_lrcpc2(0x999fc002u);  // ldapursw x2, [x0, #-4]
+  check(d.valid && !d.is_store && d.sign_extend && d.extend_64 && d.bytes == 4 && d.imm9 == -4,
+        "ldapursw x2, [x0, #-4]");
+  auto inv1 = decode_lrcpc2(0xd9800000u);  // opc=2, size=3 (unallocated)
+  auto inv2 = decode_lrcpc2(0x99c00000u);  // opc=3, size=2 (unallocated)
+  auto inv3 = decode_lrcpc2(0xd9c00000u);  // opc=3, size=3 (unallocated)
+  check(!inv1.valid && !inv2.valid && !inv3.valid, "unallocated opc/size combinations rejected");
+}
 
 template <size_t N>
 void test_cases(const char* what, const Case (&cases)[N], Lacks lacks) {
@@ -188,7 +238,11 @@ void test_ranges() {
 int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
-  test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
+  test_cases("trapped CNTPCT_EL0", kCntpct, {.cntpct = true});
+  test_cases("without LRCPC2", kLrcpc2, {.lrcpc2 = true});
+  test_cases("without SB", kSb, {.sb = true});
+  test_cases("without DIT", kDit, {.dit = true});
+  test_decode_lrcpc2();
   test_sections();
   test_corecrypto_kept();
   test_ranges();

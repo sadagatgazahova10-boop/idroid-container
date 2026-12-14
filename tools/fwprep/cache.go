@@ -355,6 +355,9 @@ const (
 	ldaprMask      = 0x3FFFFC00
 	ldapr          = 0x38BFC000 // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 	ldar           = 0x08DFFC00 // LDAR{B,H} Wt/Xt, [Xn]
+	stlr           = 0x089FFC00 // STLR{B,H} Wt/Xt, [Xn]
+	lrcpc2ZeroMask = 0x3F3FFC00
+	lrcpc2Zero     = 0x19000000 // STLUR/LDAPUR{B,H} Wt/Xt, [Xn, #0]
 	bucketLoad     = 0xA8FF25B1 // LDP X17, X9, [X13], #-16
 	bucketCompare  = 0xEB01013F // CMP X9, X1
 	bucketSign     = 0xCA01014A // EOR X10, X10, X1
@@ -410,6 +413,22 @@ func plainLdapr(w uint32) uint32 {
 		return 0
 	}
 	return ldar | w&0xC00003FF
+}
+
+// plainLrcpc2 rewrites zero-offset ARMv8.4 LDAPUR{B,H}/STLUR{B,H} to LDAR/STLR for hosts
+// without FEAT_LRCPC2 (Cortex-A76/A55). Non-zero offsets and sign-extending loads are left
+// for ikernel's SIGILL handler (kernel/isa_compat.cpp).
+func plainLrcpc2(w uint32) uint32 {
+	if w&lrcpc2ZeroMask != lrcpc2Zero {
+		return 0
+	}
+	switch (w >> 22) & 3 {
+	case 0:
+		return stlr | w&0xC00003FF
+	case 1:
+		return ldar | w&0xC00003FF
+	}
+	return 0
 }
 
 // softPacga is the UDF that stands for w, or 0 where w is no PACGA.
@@ -529,6 +548,9 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 				}
 				if p == 0 && o.Ldar {
 					p = plainLdapr(w)
+				}
+				if p == 0 && o.NoLrcpc2 {
+					p = plainLrcpc2(w)
 				}
 				if p == 0 && o.NoLse2 {
 					p = emptySlotCheck(b, off, from, from+ssize)
@@ -891,9 +913,10 @@ func applyCodePatches(b []byte) (int, error) {
 
 // Options are the host-dependent parts of the preparation.
 type Options struct {
-	Ldar    bool // LDAPR to LDAR: for a host without RCpc
-	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
-	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	Ldar     bool // LDAPR to LDAR: for a host without RCpc
+	NoPauth  bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	NoLse2   bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	NoLrcpc2 bool // zero-offset LDAPUR/STLUR to LDAR/STLR: for a host without FEAT_LRCPC2
 	// PACGA to a UDF that ikernel answers: for a host whose cores do not agree on it
 	SoftPacga bool
 }
@@ -911,17 +934,19 @@ func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 	linux := goos == "linux" || goos == "android"
 	arm64 := goarch == "arm64"
 	return Options{
-		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
-		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
-		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
+		Ldar:     linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth:  linux && arm64 && !hwcap(hwcapPACA),
+		NoLse2:   linux && arm64 && !hwcap(hwcapUSCAT),
+		NoLrcpc2: linux && arm64 && !hwcap(hwcapILRCPC),
 	}
 }
 
 const (
-	atHWCap    = 16
-	hwcapLRCPC = 1 << 15
-	hwcapUSCAT = 1 << 25 // LSE2
-	hwcapPACA  = 1 << 30
+	atHWCap     = 16
+	hwcapLRCPC  = 1 << 15
+	hwcapUSCAT  = 1 << 25 // LSE2
+	hwcapILRCPC = 1 << 26 // LRCPC2 (LDAPUR/STLUR)
+	hwcapPACA   = 1 << 30
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -1332,6 +1357,7 @@ func cacheCmd(args []string) error {
 	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
+	fl.BoolVar(&o.NoLrcpc2, "nolrcpc2", o.NoLrcpc2, "rewrite zero-offset LDAPUR/STLUR to LDAR/STLR, for a device without FEAT_LRCPC2 (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

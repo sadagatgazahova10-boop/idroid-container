@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "arm_caps.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "identity.h"
@@ -49,6 +50,12 @@ struct Entry {
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
 int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
 int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+
+const uint8_t* arm_caps_blob() {
+  static const std::array<uint8_t, 10> caps =
+      idroid::arm_caps::build_caps(getauxval(AT_HWCAP), getauxval(AT_HWCAP2));
+  return caps.data();
+}
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -191,7 +198,16 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
+    {"hw.optional.arm.FEAT_AES", {0}, [] { return i32(hwcap(HWCAP_AES)); }},
+    {"hw.optional.arm.FEAT_PMULL", {0}, [] { return i32(hwcap(HWCAP_PMULL)); }},
+    {"hw.optional.arm.FEAT_SHA1", {0}, [] { return i32(hwcap(HWCAP_SHA1)); }},
+    {"hw.optional.arm.FEAT_SHA256", {0}, [] { return i32(hwcap(HWCAP_SHA2)); }},
+    {"hw.optional.arm.FEAT_RDM", {0}, [] { return i32(hwcap(HWCAP_ASIMDRDM)); }},
+    {"hw.optional.arm.FEAT_SSBS", {0}, [] { return i32(hwcap(HWCAP_SSBS)); }},
+    {"hw.optional.AdvSIMD", {0}, [] { return i32(hwcap(HWCAP_ASIMD)); }},
+    {"hw.optional.AdvSIMD_HPFPCvt", {0}, [] { return i32(hwcap(HWCAP_ASIMDHP)); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
+    {"hw.optional.arm.caps", {0}, [] { return Value{T::kOpaque, nullptr, 0, arm_caps_blob(), 10}; }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {
